@@ -5,6 +5,7 @@ import net from "node:net"
 import { randomUUID } from "node:crypto"
 import { spawn, spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
+import { parseArgs } from "node:util"
 import { digest, git, maybe, read, readJson, save } from "./evidence.mjs"
 import { archive, checkSource, classifyFindings, dependencies, freeze, inventory, ledger, publish, publishedReport, recordReopenings,
     reportFiles, updateStrategy, validate } from "./reports.mjs"
@@ -21,8 +22,16 @@ const settings = () => readJson(path.join(home, "settings.json"))
 const maybeJson = f => { const v = maybe(f); return v && JSON.parse(v) }
 export const firstClean = "No new important findings in this reviewer's first round"
 const roundStop = "stopped before the next round"
+const completedBoundary = (reason, request) => reason === roundStop ||
+    (!request?.onlyIfContinuing && (reason === firstClean || reason === "single round complete"))
 const roundStopFile = id => path.join(state, id + ".stop-after-round.json")
-const finishingRound = info => info?.campaignId && fs.existsSync(roundStopFile(info.campaignId))
+const roundRequest = info => info?.campaignId && maybeJson(roundStopFile(info.campaignId))
+const windowFile = id => path.join(state, id + ".window.json")
+const timeWindow = info => (info.campaignId && maybeJson(windowFile(info.campaignId))) ||
+    { until: info.until, graceful: info.graceful ?? false }
+const hardDeadline = window => window.graceful ? Infinity : Date.parse(window.until)
+const restartTicket = request => request?.restart && !(maybeJson(abortFile)?.at >= Date.parse(request.at)) ? request.restart : undefined
+const gracefulStopDue = window => window.graceful && Date.now() >= Date.parse(window.until)
 export function stopReason(requested, deadline, abortAt, now = Date.now()) {
     if (abortAt >= requested) return "abort requested"
     if (now >= deadline) return "time window ended"
@@ -31,10 +40,27 @@ export function endTime(args, now = Date.now()) {
     if (!args.length) return now + 16 * 3600000
     if (args.length !== 2) throw new Error("Use --hours NUMBER or --until ISO_TIMESTAMP_WITH_ZONE")
     let end
-    if (args[0] === "--hours" && Number.isFinite(Number(args[1]))) end = now + Number(args[1]) * 3600000
+    if (args[0] === "--hours" && /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(args[1])) end = now + Math.ceil(Number(args[1]) * 3600000)
     if (args[0] === "--until" && /(?:Z|[+-]\d\d:\d\d)$/i.test(args[1])) end = Date.parse(args[1])
     if (!Number.isFinite(end) || end <= now || !Number.isFinite(new Date(end).getTime())) throw new Error("Specify a future deadline with a timezone, or positive hours")
     return end
+}
+function launchArgs(args, now = Date.now()) {
+    const { values } = parseArgs({ args, options: { new: { type: "boolean" }, effort: { type: "string" },
+        hours: { type: "string" }, until: { type: "string" }, "stop-after-hours": { type: "string" } } })
+    const limits = ["hours", "until", "stop-after-hours"].filter(key => values[key] !== undefined)
+    if (limits.length > 1) throw new Error("Choose one time window: --hours, --until or --stop-after-hours.")
+    const options = {}
+    if (values.new) options.fresh = true
+    if (values.effort !== undefined) {
+        if (!values.effort.trim()) throw new Error("--effort needs a reasoning level supported by the model.")
+        options.effort = values.effort.trim()
+    }
+    if (limits.length) {
+        const key = limits[0], end = endTime([key === "until" ? "--until" : "--hours", values[key]], now)
+        options.window = { until: new Date(end).toISOString(), graceful: key === "stop-after-hours" }
+    }
+    return options
 }
 function active() {
     return new Promise((resolve, reject) => {
@@ -58,17 +84,26 @@ async function listen(lock) {
     } finally { startup.close() }
 }
 async function status() {
-    const running = await active(), info = maybeJson(controller), config = settings()
+    const running = await active(), info = maybeJson(controller)
     const inbox = reportFiles(home), finished = reportFiles(home, true)
     let head
-    try { head = git(config.repo, "rev-parse", "--short=12", "HEAD") } catch (e) { head = "unavailable (" + e.message + ")" }
+    try { head = git(settings().repo, "rev-parse", "--short=12", "HEAD") } catch (e) { head = "unavailable (" + e.message + ")" }
     console.log(stateLabel(running, info), "| Next new round uses local HEAD", head)
     if (info) {
-        console.log("Last checkpoint", info.phase, "|", info.updated ?? info.ended ?? info.started, "|", info.reason ?? info.lastError ?? "")
-        if (running && info.retryAt) console.log("Next attempt", info.retryAt, "| Deadline", info.until)
-        if (running && finishingRound(info)) console.log("Will stop before starting another round.")
+        console.log("Last checkpoint", info.phase, "|", info.updated ?? info.ended ?? info.started, "|", info.restartError ?? info.reason ?? info.lastError ?? "")
+        const window = timeWindow(info), request = roundRequest(info)
+        if (running || !info.ended) {
+            console.log(window.graceful ? "Graceful stop scheduled for" : "Hard deadline", window.until)
+            if (info.run) {
+                const effort = maybeJson(path.join(home, "runs", info.run, "run.json"))?.effort
+                if (effort) console.log("Round reasoning effort", effort)
+            }
+        }
+        if (running && info.retryAt) console.log("Next attempt", info.retryAt)
+        if (!info.restartError && restartTicket(request) && (running || (completedBoundary(info.reason, request) && Date.now() < Date.parse(window.until)))) console.log("Restart requested after the current round.")
+        else if (running && (request || gracefulStopDue(window))) console.log("Will stop before starting another round.")
         if (info.run) console.log("Round", path.join(home, "runs", info.run), "| Commit", info.commit ?? "being selected")
-        if (info.run && !running && info.phase !== "converged") console.log("Continue saved work with: node audit.mjs start")
+        if (info.run && !running && (info.phase !== "converged" || info.restartError)) console.log("Continue saved work with: node audit.mjs start")
     }
     const alert = maybeJson(path.join(state, "last-alert.json"))
     if (alert) console.log("Last supervisor alert", alert.at, "|", alert.reason, "|", alert.delivery)
@@ -80,7 +115,7 @@ async function status() {
 export function stateLabel(running, info) {
     if (running && info?.phase === "reconnecting") return "Waiting to reconnect"
     if (running) return "Running"
-    if (info?.phase === "failed") return "Stopped on error"
+    if (info?.phase === "failed" || info?.restartError) return "Stopped on error"
     if (info?.phase === "converged") return "Stopped after a first round with no new important findings"
     if (info && info.phase !== "stopped") return "Interrupted — controller is no longer running"
     return "Stopped"
@@ -103,13 +138,14 @@ function notifyInbox(config, file) {
     save(f, { at: iso(), file, receipt })
     return receipt
 }
-export function terminalAlert(root, config, info, send = queue) {
+export function terminalAlert(root, config, info, send = queue, restarting = false) {
     const file = path.join(root, "state", "last-alert.json")
     const alert = { at: iso(), phase: info.phase, reason: info.reason, run: info.run, commit: info.commit, delivery: "Pending" }
     save(file, alert)
-    const message = config.name + " review stopped. " + info.reason + ". " +
+    const message = config.name + " reviewer stopped. " + info.reason + ". " +
         (info.run ? "Run " + path.join(root, "runs", info.run) + ". " : "") +
-        "Tell the user why it stopped and check " + path.join(root, "reports") + " for completed reports. Wait for the owner's restart instruction."
+        "Tell the user why it stopped and check " + path.join(root, "reports") + " for completed reports. " +
+        (restarting ? "The owner requested a restart with the updated instructions." : "Wait for the owner's restart instruction.")
     try { alert.delivery = send(config, message) } catch (e) { alert.delivery = "Delivery failed. " + e.message }
     save(file, alert)
     return alert.delivery
@@ -126,7 +162,7 @@ function makeBrief(home, run, meta, deps, number, config) {
         "Private source " + source, "Writable work " + work, "Audit folder " + home,
         "Committed history for optional read-only git show/diff by explicit SHA: " + config.repo, deps, "",
         "First fresh lens: " + config.lenses[number % config.lenses.length], "",
-        "Plan a focused pass in roughly " + config.roundMinutes + " minutes. See run.json one directory above work for the current deadline.",
+        "Plan a focused pass in roughly " + config.roundMinutes + " minutes. See run.json above work for the time window. A graceful stop lets this round finish its report.",
         "Keep PROGRESS.md current after each decisive probe and before a long experiment. Include phase, exact commands/seeds, evidence files, observed results and the next unresolved check.", "",
         "Review every pending report in reports/, then consult the finished report index, dispositions, and FINDINGS.md. Use other run receipts to avoid repeating a retired mechanism, a seed range, or a question. Change the probe if this lens is exhausted.",
         "", "## Published reports, oldest first within each queue", "", ...list, "",
@@ -158,7 +194,7 @@ function inspectRound(root, work, meta, config) {
     return { result, classification: classifyFindings(root, result, meta, config) }
 }
 
-export async function runOne({ root, config, previous, onceRun, deadline, stopped, stopAfterRound, record, review = reviewRound, notify = notifyInbox }) {
+export async function runOne({ root, config, previous, onceRun, deadline, graceful = false, stopped, stopAfterRound, record, review = reviewRound, notify = notifyInbox }) {
     const next = nextRound(root, previous, onceRun)
     if (next.finished) return next.finished
     if (next.concluded) return { verdict: "no-new", roundInChat: 1 }
@@ -172,6 +208,8 @@ export async function runOne({ root, config, previous, onceRun, deadline, stoppe
         lens: fs.readdirSync(path.join(root, "runs"), { withFileTypes: true }).filter(e => e.isDirectory()).length,
         roundInChat: next.roundInChat, carryThread: next.carryThread }
     meta.until = new Date(deadline).toISOString()
+    meta.graceful = graceful
+    if (!meta.threadId || !meta.effort) meta.effort = config.effort
     const checkpoint = fields => {
         Object.assign(meta, fields)
         save(path.join(run, "run.json"), meta)
@@ -218,9 +256,9 @@ export async function runOne({ root, config, previous, onceRun, deadline, stoppe
                     "Update PROGRESS.md after each decisive result and before a long batch. Record commands, receipts, remaining seeds and the next action so an interruption can be resumed. " +
                     "Write result.json last, update NEXT-STRATEGY.md when warranted, then finish this round's goal and turn. The controller selects the next round."
                 const recoveryNote = prior ? "Continue this same unfinished round. Read PROGRESS.md, the existing probes, receipts and any draft. Reuse completed evidence. Recheck an interrupted or unverified step. Address the last recorded issue if relevant: " +
-                    (meta.reason ?? "controller interruption") + ". Current allowed deadline: " + meta.until : undefined
+                    (meta.reason ?? "controller interruption") + (graceful ? ". Finish this round even if the scheduled stop passes." : ". Current hard deadline: " + meta.until) : undefined
                 checkStop()
-                await review({ binary: config.codex, effort: config.effort, work, log: path.join(run, "codex.log"), objective, stopped,
+                await review({ binary: config.codex, effort: meta.effort, work, log: path.join(run, "codex.log"), objective, stopped,
                     previousThread: meta.threadId ?? meta.carryThread, savedTurn: meta.turnId, turnBase: meta.turnBase, recovering: Boolean(prior && meta.threadId),
                     finishOnly: Boolean(meta.accepted), recoveryNote, checkpoint, hasResult: accept })
             }
@@ -283,30 +321,47 @@ export async function campaign(mode, stopped, review, onRetry) {
     }
 }
 
-export function launchOptions(action, fresh, prior, requested, specifiedDeadline) {
-    if (action === "resume" && (fresh || !prior)) throw new Error("No saved campaign selected. Use start for a new campaign.")
-    const saved = fresh ? undefined : prior
+export function launchOptions(action, options, prior, requested) {
+    const saved = options.fresh ? undefined : prior
+    if (action === "resume" && !saved) throw new Error("No saved campaign selected. Use start for a new campaign.")
     if (saved?.phase === "converged") throw new Error(firstClean + ". Use start --new to begin another campaign.")
-    const deadline = specifiedDeadline || (saved ? Date.parse(saved.until) : endTime([], requested))
-    if (!Number.isFinite(deadline) || deadline <= requested)
-        throw new Error("The saved time window has expired. Use start --hours N or start --until TIME to continue the saved work.")
+    const window = options.window ?? { until: saved?.until ?? new Date(endTime([], requested)).toISOString(), graceful: saved?.graceful ?? false }
+    if (!Number.isFinite(Date.parse(window.until)) || hardDeadline(window) <= requested)
+        throw new Error("The saved time window has expired. Supply --hours, --until or --stop-after-hours to continue.")
     // A reboot does not turn a one-round authorization into a repeating run.
     const mode = action === "resume" || (action === "start" && saved?.mode === "once" && saved.reason !== "single round complete")
         ? saved.mode : action
-    return { mode, deadline, run: saved?.run }
+    return { mode, window, run: saved?.run, effortOverride: options.effort ?? saved?.effortOverride }
 }
 
-async function run(action, requested, specifiedDeadline, fresh) {
+async function run(action, requested, options, replacing, ticket) {
     const config = settings()
     const lock = net.createServer(socket => socket.end())
     await listen(lock)
+    let reload
     try {
-        const prior = fresh ? undefined : maybeJson(controller)
-        const { mode, deadline, run: priorRun } = launchOptions(action, fresh, prior, requested, specifiedDeadline)
+        let prior = options.fresh ? undefined : maybeJson(controller)
+        const request = roundRequest(prior)
+        const pendingTicket = restartTicket(request), restarting = pendingTicket && completedBoundary(prior?.reason, request)
+        if (replacing && (prior?.campaignId !== replacing || !restarting || request.restart !== ticket)) {
+            process.send?.({ ok: true })
+            return
+        }
+        if (prior) Object.assign(prior, timeWindow(prior))
+        if (replacing && Date.parse(prior.until) <= requested) { process.send?.({ ok: true }); return }
+        // An explicit restart after a clean first round authorizes one new
+        // reviewer. Its own first clean round still ends the campaign.
+        if (restarting && prior.phase === "converged") prior = { ...prior, run: undefined, phase: "stopped", reason: "single round complete" }
+        const { mode, window, run: priorRun, effortOverride } = launchOptions(action,
+            { effort: restarting ? request.effort : undefined, ...options }, prior, requested)
+        config.effort = effortOverride ?? config.effort
+        if (typeof config.effort !== "string" || !config.effort.trim()) throw new Error("Set a reasoning level in settings.json or pass --effort LEVEL.")
+        if (pendingTicket && !restarting && options.effort) save(roundStopFile(prior.campaignId), { ...request, effort: options.effort })
         // Keep the requested boundary through a restart until it has been honored.
-        const continueCampaign = prior && prior.reason !== roundStop && prior.reason !== "single round complete"
+        const continueCampaign = prior && !restarting && prior.reason !== roundStop && prior.reason !== "single round complete"
         const campaignId = (continueCampaign && prior.campaignId) || randomUUID()
-        const meta = { started: iso(), until: new Date(deadline).toISOString(), campaignId, mode, run: priorRun, commit: priorRun ? prior.commit : undefined }
+        const meta = { started: iso(), ...window, effortOverride, campaignId, mode, run: priorRun, commit: priorRun ? prior.commit : undefined }
+        save(windowFile(campaignId), window)
         // A completed handoff may precede the controller's terminal checkpoint.
         // Preserve which round consumed a single-round request across restarts.
         if (mode === "once") meta.onceRun = prior?.mode === "once" && prior.reason !== "single round complete"
@@ -316,31 +371,35 @@ async function run(action, requested, specifiedDeadline, fresh) {
             Object.assign(meta, fields, { updated: iso() })
             save(controller, meta)
         }
-        const stopped = () => stopReason(requested, deadline, maybeJson(abortFile)?.at)
+        const stopped = () => stopReason(requested, hardDeadline(timeWindow(meta)), maybeJson(abortFile)?.at)
         record({ phase: "running" })
-        process.send?.({ ok: true, until: meta.until })
+        process.send?.({ ok: true, ...window, effort: config.effort })
         let phase, reason
         try {
-            reason = await campaign(mode, stopped, () => runOne({ root: home, config, previous: meta.run, onceRun: meta.onceRun,
-                stopAfterRound: () => finishingRound(meta), stopped, record, deadline }), async (error, wait) => {
-                const retryAt = Math.min(Date.now() + wait, deadline)
+            reason = await campaign(mode, stopped, () => {
+                const { until, graceful } = timeWindow(meta)
+                return runOne({ root: home, config, previous: meta.run, onceRun: meta.onceRun, deadline: Date.parse(until), graceful,
+                    stopAfterRound: () => roundRequest(meta) || gracefulStopDue(timeWindow(meta)), stopped, record })
+            }, async (error, wait) => {
+                const retryAt = Math.min(Date.now() + wait, hardDeadline(timeWindow(meta)))
                 record({ phase: error.retryable ? "reconnecting" : "retrying", lastError: error.message, retryAt: new Date(retryAt).toISOString() })
                 while (Date.now() < retryAt && !stopped()) await delay(Math.min(500, retryAt - Date.now()))
             })
             phase = reason === firstClean ? "converged" : "stopped"
         } catch (e) { phase = "failed"; reason = e.message }
-        record({ phase, reason, retryAt: null, ended: iso() })
-        if (phase === "failed" || phase === "converged") terminalAlert(home, config, meta)
+        record({ ...timeWindow(meta), phase, reason, retryAt: null, ended: iso() })
+        const finalRequest = roundRequest(meta)
+        const nextTicket = completedBoundary(reason, finalRequest) && restartTicket(finalRequest)
+        if (nextTicket && Date.now() < Date.parse(timeWindow(meta).until)) reload = [campaignId, nextTicket]
+        if (phase === "failed" || phase === "converged") terminalAlert(home, config, meta, queue, Boolean(reload))
     } finally { await new Promise(done => lock.close(done)) }
+    if (reload) await restartController(...reload, config)
 }
-async function start(mode, args) {
-    const fresh = args.includes("--new"), time = args.filter(v => v !== "--new")
-    const requested = Date.now(), deadline = time.length ? endTime(time, requested) : 0
-    launchOptions(mode, fresh, fresh ? undefined : maybeJson(controller), requested, deadline)
+async function background(args) {
     const fd = fs.openSync(path.join(state, "controller.log"), "a")
     let child
     try {
-        child = spawn(process.execPath, [script, "_run", mode, String(requested), String(deadline), fresh ? "new" : "continue"], {
+        child = spawn(process.execPath, [script, ...args], {
             cwd: home, detached: true, windowsHide: true, stdio: ["ignore", fd, fd, "ipc"] })
     } finally { fs.closeSync(fd) }
     try {
@@ -350,8 +409,47 @@ async function start(mode, args) {
             child.once("message", resolve)
         })
         if (!answer.ok) throw new Error(answer.error)
-        console.log("Review controller started. Deadline " + answer.until)
+        return answer
     } finally { if (child.connected) child.disconnect(); child.unref() }
+}
+
+async function restartController(campaignId, ticket, config) {
+    try { await background(["_run", "resume", String(Date.now()), "{}", campaignId, ticket]) }
+    catch (error) {
+        if (await active()) return
+        const info = maybeJson(controller)
+        if (info?.campaignId !== campaignId || restartTicket(roundRequest(info)) !== ticket) return
+        const reason = "Restart failed. " + error.message
+        // Keep the completed round and its verdict so resume can retry the handoff.
+        save(controller, { ...info, updated: iso(), restartError: reason })
+        terminalAlert(home, config, { ...info, phase: "failed", reason })
+    }
+}
+function requestRestart(campaignId, options) {
+    const ticket = randomUUID()
+    if (options.window) save(windowFile(campaignId), options.window)
+    save(roundStopFile(campaignId), { at: iso(), restart: ticket, effort: options.effort, onlyIfContinuing: options.onlyIfContinuing })
+    return ticket
+}
+// A controller launched before restart support honors the same finish-round
+// marker, but needs an outside process to launch the updated controller.
+async function legacyHandoff(campaignId, options) {
+    const config = settings()
+    const running = await active(), info = maybeJson(controller)
+    if (!running || info?.campaignId !== campaignId || ["stopped", "converged", "failed"].includes(info.phase))
+        throw new Error("The selected campaign is no longer running.")
+    const ticket = requestRestart(campaignId, options)
+    process.send?.({ ok: true })
+    for (;;) {
+        const live = await active(), current = maybeJson(controller)
+        const request = roundRequest(current)
+        if (current?.campaignId !== campaignId || restartTicket(request) !== ticket) return
+        if (!live) {
+            if (completedBoundary(current.reason, request)) await restartController(campaignId, ticket, config)
+            return
+        }
+        await delay(500)
+    }
 }
 
 export async function main(args) {
@@ -392,18 +490,43 @@ export async function main(args) {
         })
         return
     }
-    if (["start", "once", "resume"].includes(action)) return start(action, rest)
-    if (action === "stop" || action === "abort") {
-        if (rest.length) throw new Error("Use stop to finish the current round or abort to interrupt it now.")
-        if (action === "stop") {
-            if (!await active()) { console.log("Already stopped."); return }
-            const info = maybeJson(controller)
-            if (!info?.campaignId) throw new Error("This running controller predates graceful stop. Use abort to interrupt it.")
-            if (["stopped", "converged", "failed"].includes(info.phase)) { console.log("Already stopped."); return }
-            save(roundStopFile(info.campaignId), { at: iso() })
-            console.log("Will stop before starting another round. The current round can finish and publish its report.")
+    if (["start", "once", "resume"].includes(action)) {
+        const requested = Date.now(), options = launchArgs(rest, requested)
+        const answer = await background(["_run", action, String(requested), JSON.stringify(options)])
+        console.log("Review controller started. " + (answer.graceful ? "Graceful stop " : "Hard deadline ") + answer.until + ". Requested effort " + answer.effort + ".")
+        return
+    }
+    if (action === "stop" || action === "restart") {
+        let options = {}
+        if (action === "restart") {
+            options = launchArgs(rest)
+            if (options.fresh) throw new Error("Restart continues the current campaign. Use start --new for a fresh campaign.")
+        } else if (rest.length) {
+            if (rest.length !== 2 || rest[0] !== "--after-hours") throw new Error("Use stop [--after-hours N] to finish a round or abort to interrupt it now.")
+            options = launchArgs(["--stop-after-hours", rest[1]])
+        }
+        const running = await active(), info = maybeJson(controller)
+        if (!running || ["stopped", "converged", "failed"].includes(info?.phase)) {
+            if (action === "stop" && roundRequest(info)?.restart) save(roundStopFile(info.campaignId), { at: iso() })
+            console.log("Already stopped.")
             return
         }
+        if (!info?.campaignId) throw new Error("This running controller predates graceful stop. Use abort to interrupt it.")
+        if (action === "restart" || (options.window && info.graceful === undefined)) {
+            if (info.graceful === undefined) await background(["_handoff", info.campaignId, JSON.stringify({ ...options, onlyIfContinuing: action === "stop" })])
+            else requestRestart(info.campaignId, options)
+            console.log("Restart requested. The current round can finish and publish before the controller reloads.")
+        } else if (options.window) {
+            save(windowFile(info.campaignId), options.window)
+        } else {
+            save(roundStopFile(info.campaignId), { at: iso() })
+            console.log("Will stop before starting another round. The current round can finish and publish its report.")
+        }
+        if (options.window?.graceful) console.log("Scheduled graceful stop " + options.window.until + ". The round in progress then can finish.")
+        return
+    }
+    if (action === "abort") {
+        if (rest.length) throw new Error("Use abort without arguments to interrupt immediately.")
         save(abortFile, { at: Date.now() })
         for (let i = 0; i < 20 && await active(); i++) await delay(500)
         console.log(await active() ? "Abort requested. The controller is closing its current operation." : "Stopped.")
@@ -411,8 +534,9 @@ export async function main(args) {
     }
     if (action === "finish") { console.log(archive(home, rest[0], rest.slice(1).join(" "))); return }
     if (action === "_run" && process.send && ["start", "once", "resume"].includes(rest[0]))
-        return run(rest[0], Number(rest[1]), Number(rest[2]), rest[3] === "new")
-    throw new Error("Commands: init CHECKOUT | status | findings | check RUN-ID | start [--new] [--hours N | --until ISO] | resume | once | stop | abort | finish REPORT.md DISPOSITION")
+        return run(rest[0], Number(rest[1]), JSON.parse(rest[2]), rest[3], rest[4])
+    if (action === "_handoff" && process.send) return legacyHandoff(rest[0], JSON.parse(rest[1]))
+    throw new Error("Commands: init CHECKOUT | status | findings | check RUN-ID | start [--new] | resume | once | restart | stop [--after-hours N] | abort | finish REPORT.md DISPOSITION. Launch options: --effort LEVEL and --hours N | --until ISO | --stop-after-hours N.")
 }
 if (process.argv[1] && !path.relative(path.resolve(process.argv[1]), script)) main(process.argv.slice(2)).catch(e => {
     const message = e.code === "EADDRINUSE" ? "A review controller is already running." : e.message

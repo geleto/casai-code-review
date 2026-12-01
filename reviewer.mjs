@@ -206,9 +206,9 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
         if (stopped()) throw new Error(stopped())
         started ??= await rpc.request("thread/start", { ...common, allowProviderModelFallback: false })
         threadId = started.thread.id
+        if (started.reasoningEffort !== effort) throw new Error("Reasoning effort mismatch. Requested " + effort + ", received " + started.reasoningEffort)
         checkpoint({ threadId, model: started.model, effort: started.reasoningEffort, phase: "reviewing",
             ...(replacedThread ? { roundInChat: 1, replacedThread, turnId: null, turnBase: null } : {}) })
-        if (started.reasoningEffort !== effort) throw new Error("Reasoning effort mismatch. Requested " + effort + ", received " + started.reasoningEffort)
         if (stopped()) throw new Error(stopped())
         if (finishOnly) return await finishGoal()
         let latest = started.initialTurnsPage?.data?.[0]

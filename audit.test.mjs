@@ -471,9 +471,12 @@ test("manual abort and absolute deadline prevent a restart; an explicit later ca
     assert.equal(stopReason(100, 500, undefined, 500), "time window ended")
     assert.equal(stopReason(501, 700, 500, 502), undefined)
     assert.equal(endTime(["--hours", "2"], 1000), 7201000)
+    assert.equal(endTime(["--hours", "4.5"], 1000), 16201000)
+    assert.equal(endTime(["--hours", ".25"], 0), 900000)
     assert.equal(endTime(["--until", "2030-01-01T00:00:00Z"], 0), Date.parse("2030-01-01T00:00:00Z"))
     assert.throws(() => endTime(["--until", "2030-01-01T00:00:00"], 0), /future deadline/)
-    assert.throws(() => endTime(["--hours", "-1"], 0), /future deadline/)
+    for (const bad of ["-1", "0", "NaN", "Infinity", "1.2.3", "1e100", "0x4"])
+        assert.throws(() => endTime(["--hours", bad], 0), /future deadline/)
 })
 test("only a completed first-round no-new verdict stops a repeating campaign", async () => {
     const passes = [{ verdict: "findings", roundInChat: 1 }, { verdict: "findings", roundInChat: 2 },
@@ -494,7 +497,7 @@ test("transient launch failures retry once and reported effort mismatch ends the
     const mismatch = () => { throw new Error("Reasoning effort mismatch") }
     await assert.rejects(campaign("start", () => undefined, mismatch, () => assert.fail("must not start another chat")), /Reasoning effort mismatch/)
 })
-function fakeReviewer({ repliedEffort = "ultra", outcome = "completed", stopOnGoal, ready = true, previousThread, resumeError, latest, recovering, savedTurn, turnBase, live, onRequest } = {}) {
+function fakeReviewer({ effort = "ultra", repliedEffort = effort, outcome = "completed", stopOnGoal, ready = true, previousThread, resumeError, latest, recovering, savedTurn, turnBase, live, onRequest } = {}) {
     const calls = [], events = new Set(), checkpoints = []
     let stop, closed = false
     const open = () => ({
@@ -522,20 +525,22 @@ function fakeReviewer({ repliedEffort = "ultra", outcome = "completed", stopOnGo
             return { goal: { status: params?.status } }
         }
     })
-    return { calls, checkpoints, closed: () => closed, run: () => reviewRound({ effort: "ultra", work: "fixture/work", objective: "offline fixture",
+    return { calls, checkpoints, closed: () => closed, run: () => reviewRound({ effort, work: "fixture/work", objective: "offline fixture",
         previousThread, recovering, savedTurn, turnBase, recoveryNote: recovering ? "Read PROGRESS.md" : undefined,
         open, stopped: () => stop, checkpoint: v => checkpoints.push(v), hasResult: () => ready }) }
 }
-test("mock protocol pins Ultra for the thread and the turn and only completes after a validated report", async () => {
-    const r = fakeReviewer()
-    await r.run()
-    assert.equal(r.calls.find(([n]) => n === "thread/start")[1].config.model_reasoning_effort, "ultra")
-    assert.equal(r.calls.find(([n]) => n === "turn/start")[1].effort, "ultra")
-    assert.equal(r.checkpoints[0].effort, "ultra")
-    assert.deepEqual(r.calls.filter(([n]) => n === "thread/goal/set").map(([, p]) => p.status), ["active", "complete"])
-    assert.ok(r.closed())
+test("the thread, turn and report use the selected reasoning effort", async () => {
+    for (const effort of ["medium", "high", "ultra"]) {
+        const r = fakeReviewer({ effort })
+        await r.run()
+        assert.equal(r.calls.find(([n]) => n === "thread/start")[1].config.model_reasoning_effort, effort)
+        assert.equal(r.calls.find(([n]) => n === "turn/start")[1].effort, effort)
+        assert.equal(r.checkpoints[0].effort, effort)
+        assert.deepEqual(r.calls.filter(([n]) => n === "thread/goal/set").map(([, p]) => p.status), ["active", "complete"])
+        assert.ok(r.closed())
+    }
 })
-test("a lower effort never starts the model turn; a failed or draft turn cannot publish", async () => {
+test("an effort mismatch never starts the model turn; a failed or draft turn cannot publish", async () => {
     const mismatch = fakeReviewer({ repliedEffort: "max" })
     await assert.rejects(mismatch.run, /Reasoning effort mismatch/)
     assert.ok(!mismatch.calls.some(([n]) => n === "turn/start"))
@@ -557,16 +562,18 @@ test("user abort interrupts only the mock reviewer; time limit does not claim a 
 
 test("restart defaults to the saved campaign and requires an explicit new window after expiry", () => {
     const saved = { run: "old-round", mode: "once", until: new Date(5000).toISOString(), phase: "reviewing" }
-    assert.deepEqual(launchOptions("start", false, saved, 1000, 0), { mode: "once", deadline: 5000, run: "old-round" })
-    assert.equal(launchOptions("start", false, { ...saved, reason: "single round complete" }, 1000, 0).mode, "start")
-    assert.equal(launchOptions("resume", false, saved, 1000, 0).mode, "once")
-    assert.throws(() => launchOptions("start", false, saved, 5001, 0), /expired/)
-    assert.equal(launchOptions("start", false, saved, 5001, 6000).run, "old-round")
-    assert.equal(launchOptions("start", true, saved, 1000, 0).run, undefined)
+    assert.deepEqual(launchOptions("start", {}, saved, 1000), { mode: "once", window: { until: saved.until, graceful: false }, run: "old-round", effortOverride: undefined })
+    assert.equal(launchOptions("start", {}, { ...saved, reason: "single round complete" }, 1000).mode, "start")
+    assert.equal(launchOptions("resume", {}, saved, 1000).mode, "once")
+    assert.throws(() => launchOptions("start", {}, saved, 5001), /expired/)
+    assert.equal(launchOptions("resume", {}, { ...saved, graceful: true }, 5001).run, "old-round")
+    const window = { until: new Date(7000).toISOString(), graceful: false }
+    assert.equal(launchOptions("start", { window }, saved, 5001).run, "old-round")
+    assert.equal(launchOptions("start", { fresh: true }, saved, 1000).run, undefined)
     saved.phase = "converged"
-    assert.throws(() => launchOptions("start", false, saved, 1000, 0), /--new/)
-    assert.equal(launchOptions("start", true, saved, 1000, 7000).deadline, 7000)
-    assert.throws(() => launchOptions("resume", false, undefined, 1000, 0), /No saved/)
+    assert.throws(() => launchOptions("start", {}, saved, 1000), /--new/)
+    assert.deepEqual(launchOptions("start", { fresh: true, window }, saved, 1000).window, window)
+    assert.throws(() => launchOptions("resume", {}, undefined, 1000), /No saved/)
 })
 
 function recoveryFixture(t) {
@@ -712,15 +719,16 @@ test("error and first-round stop alerts are durable even when supervisor wake fa
     assert.match(stateLabel(false, {phase: "converged"}), /first round with no new important findings/)
     assert.equal(stateLabel(false, undefined), "Stopped")
 })
-test("native resume uses the saved reviewer, pins Ultra and reuses acknowledged or live turns", async () => {
-    const resumed = fakeReviewer({ previousThread: "saved", savedTurn: "t", recovering: true })
+test("native resume uses the saved reviewer, pins the selected effort and reuses acknowledged or live turns", async () => {
+    const resumed = fakeReviewer({ previousThread: "saved", savedTurn: "t", recovering: true, effort: "high" })
     await resumed.run()
     assert.ok(!resumed.calls.some(([n]) => n === "thread/start"))
     const request = resumed.calls.find(([n]) => n === "thread/resume")[1]
     assert.equal(request.threadId, "saved")
-    assert.equal(request.config.model_reasoning_effort, "ultra")
+    assert.equal(request.config.model_reasoning_effort, "high")
     const turn = resumed.calls.find(([n]) => n === "turn/start")[1]
     assert.equal(turn.cwd, "fixture/work")
+    assert.equal(turn.effort, "high")
     assert.match(turn.input[0].text, /PROGRESS/)
     for (const [status, live] of [["completed", false], ["inProgress", true]]) {
         const saved = fakeReviewer({ previousThread: "saved", savedTurn: "t", recovering: true, latest: { id: "t", status }, live })
@@ -932,7 +940,7 @@ readline.createInterface({input:process.stdin}).on("line", line => {
     assert.equal(readJson(path.join(work, "..", "run.json")).handoffComplete, true)
 })
 
-test("public commands recover a saved round, deliver alerts and honor graceful stop or immediate abort", { timeout: 35000 }, async t => {
+function commandFixture(t) {
     const f = recoveryFixture(t), root = f.root, script = path.join(root, "audit.mjs")
     for (const name of ["audit.mjs", "reports.mjs", "evidence.mjs"]) fs.copyFileSync(fileURLToPath(new URL(name, import.meta.url)), path.join(root, name))
     save(path.join(root, "settings.json"), { ...config, repo: path.join(root, "upstream"), codex: process.execPath,
@@ -941,32 +949,20 @@ test("public commands recover a saved round, deliver alerts and honor graceful s
     save(path.join(root, "artifacts.json"), fixtureEvidence(sha))
     // Only the fake reviewer and a local receipt writer run in this copy.
     fs.writeFileSync(path.join(root, "queue"), "require('node:fs').appendFileSync('mock-messages.jsonl', JSON.stringify(process.argv.slice(2)) + '\\n')")
-    fs.writeFileSync(path.join(root, "reviewer.mjs"), [
-        "import fs from 'node:fs'", "import path from 'node:path'", "import {fileURLToPath} from 'node:url'",
-        "const root = path.dirname(fileURLToPath(import.meta.url))",
-        "export async function reviewRound(o) {",
-        " const state = path.join(root, 'outage'), journal = path.join(o.work, 'PROGRESS.md')",
-        " if (fs.existsSync(path.join(root, 'force-error'))) throw new Error('authentication failure from offline fixture')",
-        " if (fs.existsSync(path.join(root, 'offline'))) {",
-        "   o.checkpoint({threadId:'survivor',turnId:'turn-1',phase:'reviewing',effort:'ultra',model:'mock'})",
-        "   fs.writeFileSync(journal,'Continue at seed 51.'); fs.writeFileSync(state,o.work)",
-        "   throw Object.assign(new Error('DNS unavailable'), {retryable:true})",
-        " }",
-        " if (fs.existsSync(path.join(root, 'crash-once'))) {fs.unlinkSync(path.join(root, 'crash-once')); process.exit(73)}",
-        " if (!fs.existsSync(state)) {",
-        "   o.checkpoint({threadId:'survivor', turnId:'turn-1', phase:'reviewing', effort:'ultra', model:'mock'})",
-        "   fs.writeFileSync(journal, 'Continue at seed 51.'); fs.writeFileSync(state, o.work); process.exit(73)",
-        " }",
-        " if (!o.recovering || o.previousThread !== 'survivor' || fs.readFileSync(state, 'utf8') !== o.work || !fs.readFileSync(journal, 'utf8').includes('51')) throw new Error('lost the recovery checkpoint')",
-        " const r = JSON.parse(fs.readFileSync(path.join(root, 'template.json')))",
-        " r.commit = JSON.parse(fs.readFileSync(path.join(o.work, '..', 'run.json'))).commit;",
-        " if (!fs.existsSync(path.join(root, 'important'))) {r.verdict = 'no-new'; r.findings[0].importance = 'minor'}",
-        " else r.findings[0].key = fs.readFileSync(path.join(root, 'important'), 'utf8')",
-        " for (const [name, contents] of Object.entries(JSON.parse(fs.readFileSync(path.join(root, 'artifacts.json'))))) fs.writeFileSync(path.join(o.work,name), contents.replaceAll('a'.repeat(40),r.commit));",
-        " fs.writeFileSync(path.join(o.work, 'result.json'), JSON.stringify(r));",
-        " if (!o.hasResult()) throw new Error('missing validation')",
-        "}"
-    ].join("\n"))
+    function reviewer(body) {
+        fs.writeFileSync(path.join(root, "reviewer.mjs"), [
+            "import fs from 'node:fs'", "import path from 'node:path'", "import {fileURLToPath} from 'node:url'",
+            "const root = path.dirname(fileURLToPath(import.meta.url))", "export async function reviewRound(o) {", body,
+            " const r = JSON.parse(fs.readFileSync(path.join(root, 'template.json')))",
+            " r.commit = JSON.parse(fs.readFileSync(path.join(o.work, '..', 'run.json'))).commit;",
+            " if (!fs.existsSync(path.join(root, 'important'))) {r.verdict = 'no-new'; r.findings[0].importance = 'minor'}",
+            " else r.findings[0].key = fs.readFileSync(path.join(root, 'important'), 'utf8')",
+            " for (const [name, contents] of Object.entries(JSON.parse(fs.readFileSync(path.join(root, 'artifacts.json'))))) fs.writeFileSync(path.join(o.work,name), contents.replaceAll('a'.repeat(40),r.commit));",
+            " fs.writeFileSync(path.join(o.work, 'result.json'), JSON.stringify(r));",
+            " if (!o.hasResult()) throw new Error('missing validation')",
+            "}"
+        ].join("\n"))
+    }
     function command(...args) {
         const r = spawnSync(process.execPath, [script, ...args], { cwd: root, windowsHide: true, encoding: "utf8", timeout: 13000 })
         if (r.error) throw r.error
@@ -977,16 +973,36 @@ test("public commands recover a saved round, deliver alerts and honor graceful s
         assert.equal(r.code, 0, r.text)
         return r.text
     }
-    async function waitStatus(label) {
+    async function waitStatus(label, matches = () => true) {
         const end = Date.now() + 9000
         let s
         do {
             s = ok("status")
-            if (s.startsWith(label)) return s
+            if (s.startsWith(label) && matches(s)) return s
             await new Promise(done => setTimeout(done, 100))
         } while (Date.now() < end)
         assert.fail("Expected " + label + ", got " + s)
     }
+    return { ...f, command, ok, waitStatus, reviewer }
+}
+
+test("public commands recover a saved round, deliver alerts and honor graceful stop or immediate abort", { timeout: 35000 }, async t => {
+    const f = commandFixture(t), { root, command, ok, waitStatus } = f
+    f.reviewer(`
+        const state = path.join(root, 'outage'), journal = path.join(o.work, 'PROGRESS.md')
+        if (fs.existsSync(path.join(root, 'force-error'))) throw new Error('authentication failure from offline fixture')
+        if (fs.existsSync(path.join(root, 'offline'))) {
+            o.checkpoint({threadId:'survivor',turnId:'turn-1',phase:'reviewing',effort:o.effort,model:'mock'})
+            fs.writeFileSync(journal,'Continue at seed 51.'); fs.writeFileSync(state,o.work)
+            throw Object.assign(new Error('DNS unavailable'), {retryable:true})
+        }
+        if (fs.existsSync(path.join(root, 'crash-once'))) {fs.unlinkSync(path.join(root, 'crash-once')); process.exit(73)}
+        if (!fs.existsSync(state)) {
+            o.checkpoint({threadId:'survivor',turnId:'turn-1',phase:'reviewing',effort:o.effort,model:'mock'})
+            fs.writeFileSync(journal, 'Continue at seed 51.'); fs.writeFileSync(state, o.work); process.exit(73)
+        }
+        if (!o.recovering || o.previousThread !== 'survivor' || fs.readFileSync(state, 'utf8') !== o.work || !fs.readFileSync(journal, 'utf8').includes('51')) throw new Error('lost the recovery checkpoint')
+    `)
     try {
         ok("start", "--hours", "0.03")
         await waitStatus("Interrupted")
@@ -1079,5 +1095,145 @@ test("public commands recover a saved round, deliver alerts and honor graceful s
         ok("resume")
         await waitStatus("Waiting to reconnect")
         assert.notEqual(readJson(controller).run, finalRun)
+    } finally { ok("abort") }
+})
+
+test("a graceful restart loads edited files after publication and a fractional stop survives an offline restart", { timeout: 30000 }, async t => {
+    const { root, commit, reviewer, command, ok, waitStatus } = commandFixture(t)
+    const controllerFile = path.join(root, "state", "controller.json"), profile = path.join(root, "settings.json")
+    function install(version) {
+        reviewer(`
+            const version = ${JSON.stringify(version)}
+            const observed = { work: o.work, effort: o.effort, previousThread: o.previousThread,
+                instructions: fs.readFileSync(path.join(o.work, "REVIEW.md"), "utf8"), pid: process.pid }
+            fs.writeFileSync(path.join(root, version + ".json"), JSON.stringify(observed))
+            o.checkpoint({threadId:"same-reviewer",phase:"reviewing",effort:o.effort,model:"offline"})
+            while (!fs.existsSync(path.join(o.work, "release"))) {
+                if (o.stopped()) throw new Error(o.stopped())
+                const crash = path.join(o.work, "power-loss")
+                if (fs.existsSync(crash)) { fs.unlinkSync(crash); process.exit(73) }
+                await new Promise(done => setTimeout(done, 20))
+            }
+        `)
+    }
+    const observed = async version => {
+        const file = path.join(root, version + ".json")
+        await waitStatus("Running", () => fs.existsSync(file))
+        return readJson(file)
+    }
+    const release = round => fs.writeFileSync(path.join(round.work, "release"), "")
+    const important = key => fs.writeFileSync(path.join(root, "important"), key)
+    try {
+        install("original")
+        assert.match(command("start", "--stop-after-hours", "0").text, /positive hours/)
+        assert.match(command("start", "--hours", "4", "--stop-after-hours", "4.5").text, /one time window/)
+        assert.match(command("start", "--effort", "").text, /reasoning level/)
+        assert.equal(fs.existsSync(controllerFile), false)
+        const before = Date.now()
+        assert.match(ok("start", "--stop-after-hours", "4.5"), /Graceful stop/)
+        const first = await observed("original"), initial = readJson(controllerFile)
+        assert.equal(initial.graceful, true)
+        assert.ok(Date.parse(initial.until) >= before + 4.5 * 3600000 && Date.parse(initial.until) <= Date.now() + 4.5 * 3600000)
+        assert.equal(first.effort, "ultra")
+        ok("restart")
+        assert.match(ok("status"), /Restart requested after the current round/)
+        // Edits after the restart command must reach the replacement.
+        install("updated")
+        save(profile, { ...readJson(profile), effort: "medium" })
+        fs.writeFileSync(path.join(root, "REVIEW.md"), "Review the revised contract.")
+        const secondCommit = commit("updated target")
+        assert.equal(reportFiles(root).length, 0)
+        important("before-restart")
+        release(first)
+        const second = await observed("updated")
+        assert.notEqual(second.pid, first.pid)
+        assert.equal(second.effort, "medium")
+        assert.equal(second.instructions, "Review the revised contract.")
+        assert.equal(second.previousThread, "same-reviewer")
+        assert.equal(readJson(controllerFile).commit, secondCommit)
+        assert.equal(readJson(controllerFile).until, initial.until)
+        assert.equal(readJson(path.join(first.work, "..", "run.json")).handoffComplete, true)
+        assert.equal(reportFiles(root).length, 1)
+        ok("restart", "--effort", "high", "--hours", "0.5")
+        install("final")
+        important("after-restart")
+        release(second)
+        const last = await observed("final"), finalRun = readJson(controllerFile).run
+        assert.equal(last.effort, "high")
+        assert.equal(readJson(controllerFile).graceful, false)
+        assert.equal(reportFiles(root).length, 2)
+        ok("stop", "--after-hours", ".000005")
+        await waitStatus("Running", s => s.includes("Will stop before starting another round"))
+        assert.equal(reportFiles(root).length, 2)
+        fs.writeFileSync(path.join(last.work, "power-loss"), "")
+        await waitStatus("Interrupted")
+        ok("resume", "--effort", "low")
+        await waitStatus("Running", s => s.includes("Round reasoning effort high"))
+        assert.equal(readJson(controllerFile).run, finalRun)
+        assert.equal(readJson(controllerFile).graceful, true)
+        important("finish-after-cutoff")
+        release(last)
+        assert.match(await waitStatus("Stopped"), /stopped before the next round/)
+        assert.equal(readJson(controllerFile).run, finalRun)
+        assert.equal(reportFiles(root).length, 3)
+        assert.equal(readJson(path.join(last.work, "..", "run.json")).handoffComplete, true)
+
+        install("cancel")
+        ok("resume", "--stop-after-hours", "1")
+        const cancel = await observed("cancel")
+        assert.equal(cancel.effort, "low")
+        ok("restart")
+        ok("stop")
+        assert.doesNotMatch(ok("status"), /Restart requested/)
+        important("cancel-restart")
+        release(cancel)
+        assert.match(await waitStatus("Stopped"), /stopped before the next round/)
+        assert.equal(reportFiles(root).length, 4)
+    } finally { ok("abort") }
+})
+
+test("an explicit restart survives a reboot and starts one more round after a clean verdict or single-round completion", { timeout: 22000 }, async t => {
+    const { root, reviewer, ok, waitStatus } = commandFixture(t)
+    const cursor = () => readJson(path.join(root, "state", "controller.json"))
+    reviewer(`
+        o.checkpoint({threadId:"reviewer",phase:"reviewing",model:"mock",effort:o.effort})
+        while (!fs.existsSync(path.join(o.work, "release"))) {
+            if (o.stopped()) throw new Error(o.stopped())
+            const crash = path.join(o.work, "power-loss")
+            if (fs.existsSync(crash)) { fs.unlinkSync(crash); process.exit(73) }
+            await new Promise(done => setTimeout(done, 20))
+        }
+    `)
+    const touch = (id, file) => fs.writeFileSync(path.join(root, "runs", id, "work", file), "")
+    try {
+        for (const important of [false, true]) {
+            if (important) fs.writeFileSync(path.join(root, "important"), "important-before-restart")
+            ok("once", "--new", "--effort", "medium")
+            await waitStatus("Running", () => cursor().phase === "reviewing")
+            const first = cursor().run
+            ok("restart", "--effort", "low")
+            touch(first, "power-loss")
+            await waitStatus("Interrupted")
+            ok("resume")
+            await waitStatus("Running", s => s.includes("Restart requested") && s.includes("Round reasoning effort medium"))
+            const profile = path.join(root, "settings.json"), settingsBefore = read(profile)
+            if (!important) fs.writeFileSync(profile, "{unfinished edit")
+            touch(first, "release")
+            if (!important) {
+                await waitStatus("Stopped on error", s => s.includes("Restart failed"))
+                assert.equal(reportFiles(root).length, 1)
+                fs.writeFileSync(profile, settingsBefore)
+                ok("resume")
+            }
+            await waitStatus("Running", () => cursor().phase === "reviewing" && cursor().run !== first)
+            const second = cursor().run, info = readJson(path.join(root, "runs", second, "run.json"))
+            assert.equal(cursor().mode, "once")
+            assert.equal(info.effort, "low")
+            assert.equal(info.roundInChat, important ? 2 : 1)
+            assert.equal(info.carryThread, important ? "reviewer" : undefined)
+            touch(second, "release")
+            await waitStatus("Stopped", () => cursor().run === second)
+            assert.equal(reportFiles(root).length, important ? 4 : 2)
+        }
     } finally { ok("abort") }
 })

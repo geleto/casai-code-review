@@ -2,7 +2,7 @@
 
 You control the audit through any local Codex chat with access to this checkout. Ask it to start, check, stop or resume the background reviewer. When a report arrives, you can verify and fix the issue yourself, ask the agent in your chat to do both, or divide those steps between you.
 
-The reviewer looks for bugs, simplifications and improvements. Each completed report traces a design question through real code, including rounds that find no behavioral defect. An actionable simplification gets its own ledger entry. Every review requests `ultra` reasoning at thread creation and on its first turn, which sets the effort for subsequent turns. The controller records the model and effort and stops the campaign if the thread configuration does not confirm the requested effort.
+The reviewer looks for bugs, simplifications and improvements. Each completed report traces a design question through real code, including rounds that find no behavioral defect. An actionable simplification gets its own ledger entry. The controller requests the chosen reasoning effort on the thread and turn, verifies the level Codex confirms, and records it in the report.
 
 ## Check progress or a report
 
@@ -14,7 +14,7 @@ Give your Codex chat the path to this guide and ask it to summarize pending find
 
 ## Run and stop controls
 
-The controller starts only on explicit instruction. There is no login task, timer or reboot restart. From this folder the Windows commands are:
+Run these commands from the review folder. After a reboot, use `resume` to continue from the saved checkpoint.
 
 | Action | Command |
 | --- | --- |
@@ -24,21 +24,28 @@ The controller starts only on explicit instruction. There is no login task, time
 | Resume in the saved single-round or repeating mode | `node audit.mjs resume` |
 | Continue saved work with a new window | `node audit.mjs start --hours 4` |
 | Explicitly start a new campaign with a new reviewer | `node audit.mjs start --new --hours 4` |
+| Start with high effort and finish the round in progress after 4½ hours | `node audit.mjs start --effort high --stop-after-hours 4.5` |
 | End at a specific quota reset | `node audit.mjs start --until <ISO-timestamp-with-timezone>` |
 | Do one round and stop | `node audit.mjs once` |
 | Finish the current round, publish its report and stop | `node audit.mjs stop` |
+| Set a graceful stop for 4½ hours from now | `node audit.mjs stop --after-hours 4.5` |
+| Publish this round and reload the controller and instructions | `node audit.mjs restart` |
 | Interrupt immediately and keep the checkpoint | `node audit.mjs abort` |
 | Archive an adjudicated report | `node audit.mjs finish <filename.md> "<disposition and relevant commit or check>"` |
 
-The first launch and an explicit `--new` campaign default to 16 hours. A resumed campaign keeps its recorded deadline unless you supply a new window. Use `--until` with a timezone near a quota reset. One controller holds the local lock.
+A new campaign defaults to a 16-hour hard deadline. Choose one time window. `--hours` and `--until` interrupt at the deadline. `--stop-after-hours` accepts positive decimal hours. At that time the controller finishes the admitted round, including reconnecting and publishing its report. Changing a running campaign with `stop --after-hours` replaces its previous window. `status` shows the cutoff. To continue beyond a cutoff already reached, supply a new window on `resume`.
 
-`stop` returns as soon as it records the request. Check `status` while the reviewer finishes. The request survives reconnection and restart. Use `abort` for an immediate interruption and `resume` to continue saved work.
+Set the default effort in `settings.json` or use `--effort LEVEL` on `start`, `once`, `resume` or `restart`. The starter profile uses `ultra`. An explicit level carries forward in the campaign. A round with an established reviewer keeps its effort through recovery.
+
+`stop` and `restart` return as soon as the request is recorded. A restart waits for publication, loads the controller and settings from disk, and continues with the latest instructions and target commit. An explicit restart authorizes another round even if the current one finishes a single-round review or finds nothing important on its first pass. The existing time window still applies. A subsequent `stop` or `abort` cancels the restart. If the laptop restarts during the handoff, use `resume`.
+
+A reviewer already running when you install these controls can finish its round and reload through `restart`. Its original hard deadline applies until that handoff.
 
 ## Errors and recovery
 
 `status` checks the controller's live lock and its durable record in `state/controller.json`. An operational failure shows **Stopped on error** with its reason. A missing process whose last recorded phase was active shows **Interrupted**. The controller tries to notify the configured chat on a terminal error and when a reviewer completes its first round with no new important findings. `state/last-alert.json` records the reason, run ID, time and queue receipt. A hard shutdown can occur before an alert is sent. The status command still detects the interrupted checkpoint after reboot.
 
-If the laptop loses coverage, leave the controller running. Codex first tries to reconnect its stream. If the controller needs to reconnect, `status` shows **Waiting to reconnect**, the last error, the next attempt and the original deadline. It retries after 5 seconds and doubles the interval up to one minute, in both repeating and single-round reviews. An abort or an expired deadline ends the wait. The signed-in account, quota and reasoning-effort checks still apply.
+If the laptop loses coverage, leave the controller running. Codex first tries to reconnect its stream. If the controller needs to reconnect, `status` shows **Waiting to reconnect**, the last error, the next attempt and the current time window. It retries after 5 seconds and doubles the interval up to one minute, in both repeating and single-round reviews. An abort or an expired hard deadline ends the wait. The signed-in account, quota and reasoning-effort checks still apply.
 
 On reconnection the controller reopens the saved thread, commit and work folder. It rejoins a live turn, checks a completed turn’s report, or continues an interrupted turn from the progress notes. If the computer slept past the deadline or restarted, use `node audit.mjs resume --hours 2` to give the saved work another two hours. Local reports and status remain available if a chat notification fails.
 
@@ -52,7 +59,7 @@ If the interruption fell between rounds, the last completed report determines wh
 2. `runs/<id>/work/BRIEF.md` points to pending reports, dispositions, known mechanisms, recent experiments and a rotating question. Each round has a native review goal, the local `REVIEW.md` protocol and active tactics from `STRATEGY.md`. In a repeating campaign the same reviewer continues when the published report contains a new important finding. A later round with no new important findings starts a new reviewer. A first round with no new important findings stops the campaign, including a first round containing minor findings. [Round lifecycle](README.md#how-rounds-and-reviewers-work)
 3. Only a completed turn with a validated report and a clean pinned checkout can publish. Each required coverage area links to an observation, including at least one fresh checkpoint. Earlier results can cover other areas when their recorded dependencies still match. The controller checks known keys immediately before publication and moves the report into `reports/` in one rename. A proven recurrence reopens the original key. Its importance determines whether it qualifies for continuation. Incomplete runs remain in `runs/`. [Evidence requirements and replay command](EVIDENCE.md)
 4. When a reviewer learns a cheaper or more discriminating way to test, it can write `NEXT-STRATEGY.md`. The controller installs that playbook after a completed round. Copies of the incoming and proposed tactics stay with the run. A concurrent human edit takes precedence. You retain control of the review protocol, controller and project fixes.
-5. Short fresh probes get priority. Reviewers record elapsed times and reuse coverage receipts whose code and contracts still apply. The default planning allowance is 45 minutes per round. Your deadline applies even mid-round. You can run release-scale tests and maintain the local ledger yourself or delegate that work to your Codex chat.
+5. Short fresh probes get priority. Reviewers record elapsed times and reuse coverage receipts whose code and contracts still apply. The default planning allowance is 45 minutes per round. You can run release-scale tests and maintain the local ledger yourself or delegate that work to your Codex chat.
 
 ## Handling a completed report
 

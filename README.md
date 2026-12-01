@@ -4,7 +4,7 @@ Cascada Code Review runs a background Codex agent that looks for important bugs 
 
 ## Start using it
 
-You’ll need Git, Node.js 24 and a signed-in Codex CLI that supports thread goals and `ultra` reasoning. In a local Codex chat with terminal access, paste this request with your project path.
+You’ll need Git, Node.js 24 and a signed-in Codex CLI that supports thread goals. In a local Codex chat with terminal access, paste this request with your project path.
 
 > Clone `https://github.com/geleto/cascada-code-review` beside my project at `<project-path>`. Read `START-HERE.md` in the review folder, initialize the tool for my project, and show me its status.
 
@@ -12,14 +12,16 @@ For terminal setup, clone this tool beside your project and run `node audit.mjs 
 
 | What you want | Ask your Codex chat | Terminal command |
 | --- | --- | --- |
-| Start | “Review my project for two hours.” | `node audit.mjs start --hours 2` |
+| Start with a chosen effort and time window | “Use high effort for 4½ hours, then finish that round.” | `node audit.mjs start --effort high --stop-after-hours 4.5` |
 | Check progress | “What is the reviewer working on?” | `node audit.mjs status` |
 | Finish this round and stop | “Publish the current round’s report, then stop.” | `node audit.mjs stop` |
+| Schedule a graceful stop while running | “In 4½ hours, finish the round in progress and stop.” | `node audit.mjs stop --after-hours 4.5` |
+| Reload updates after this round | “Finish this round, then restart with my updated instructions.” | `node audit.mjs restart` |
 | Interrupt now | “Abort the review and save my place.” | `node audit.mjs abort` |
 | Resume | “Continue the saved review for two more hours.” | `node audit.mjs resume --hours 2` |
 | See findings | “What has been found or fixed?” | `node audit.mjs findings` |
 
-If Wi-Fi drops, leave the controller running. It retries automatically within your time window. After a reboot, use `resume`.
+The default effort is `ultra`. Use `--effort` with a level your model supports. A graceful stop lets the last round publish. Use `--hours` or `--until` for a hard deadline. If Wi-Fi drops, the controller retries. After a reboot, use `resume`.
 
 ## Check progress and use the results
 
