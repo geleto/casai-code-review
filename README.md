@@ -1,8 +1,6 @@
 # Cascada Code Review
 
-**You control the review from an ordinary local Codex chat.** Ask it to start a review, check progress, stop, or resume. A separate, read-only **reviewer** looks for important bugs, improvements and simplifications on a private snapshot of your project's latest local commit. It saves reports and runnable checks in your local review folder.
-
-**You can verify findings and apply fixes yourself, ask the Codex agent in your chat to do both, or share the work.** For example, you can fix a bug and ask Codex to rerun the check that exposed it. Any local Codex chat with access to the review folder can pick up a saved report. To edit the code, it also needs write access to the target project.
+Cascada Code Review runs a background Codex agent to find important bugs and test ways to improve or simplify your code. Each round examines a read-only copy of your latest local Git commit and produces a report with checks you can rerun.
 
 ## Your first review from a Codex chat
 
@@ -19,7 +17,7 @@ Setup leaves the reviewer stopped. The starter profile focuses on asynchronous c
 | “Stop the review and save my place.” | `node audit.mjs stop` |
 | “Resume the saved review for up to two more hours.” | `node audit.mjs resume --hours 2` |
 
-To have Codex handle a report, give the same chat or another local chat this request. Replace `<review-folder>` with the path to your `cascada-code-review` checkout.
+You or another agent can oversee the reviewer, verify its findings and apply fixes. To hand a report to Codex, paste this request into a local chat and replace `<review-folder>` with the path to your `cascada-code-review` checkout.
 
 > Read `<review-folder>/START-HERE.md` and the pending reports. Verify each finding against my project, fix the issues with clear solutions, and bring any design decisions to me. Record the outcomes and archive each report when handled.
 
