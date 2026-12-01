@@ -497,7 +497,7 @@ test("transient launch failures retry once and reported effort mismatch ends the
     const mismatch = () => { throw new Error("Reasoning effort mismatch") }
     await assert.rejects(campaign("start", () => undefined, mismatch, () => assert.fail("must not start another chat")), /Reasoning effort mismatch/)
 })
-function fakeReviewer({ effort = "ultra", repliedEffort = effort, outcome = "completed", stopOnGoal, ready = true, previousThread, resumeError, latest, recovering, savedTurn, turnBase, live, onRequest } = {}) {
+function fakeReviewer({ effort = "ultra", repliedEffort = effort, outcome = "completed", stopOnGoal, ready = true, previousThread, resumeError, latest, recovering, savedTurn, turnBase, previousFailure, live, onRequest } = {}) {
     const calls = [], events = new Set(), checkpoints = []
     let stop, closed = false
     const open = () => ({
@@ -526,7 +526,7 @@ function fakeReviewer({ effort = "ultra", repliedEffort = effort, outcome = "com
         }
     })
     return { calls, checkpoints, closed: () => closed, run: () => reviewRound({ effort, work: "fixture/work", objective: "offline fixture",
-        previousThread, recovering, savedTurn, turnBase, recoveryNote: recovering ? "Read PROGRESS.md" : undefined,
+        previousThread, recovering, savedTurn, turnBase, previousFailure, recoveryNote: recovering ? "Read PROGRESS.md" : undefined,
         open, stopped: () => stop, checkpoint: v => checkpoints.push(v), hasResult: () => ready }) }
 }
 test("the thread, turn and report use the selected reasoning effort", async () => {
@@ -593,7 +593,7 @@ function recoveryFixture(t) {
     const cursor = () => fs.existsSync(stateFile) ? readJson(stateFile) : {}
     const step = (review, notify = () => "notified", stopAfterRound) => runOne({ root, config: project, previous: cursor().run, deadline,
         stopped: () => undefined, stopAfterRound, record: v => save(stateFile, v), review, notify })
-    return { root, first, cursor, commit, step }
+    return { root, first, cursor, commit, step, project }
 }
 function resultFor(opts, edit = () => {}) {
     const meta = readJson(path.join(opts.work, "..", "run.json")), r = exampleResult(meta.commit)
@@ -603,11 +603,13 @@ function resultFor(opts, edit = () => {}) {
 }
 test("restart preserves the reviewer and snapshot; minor findings hand off once and then stop", async t => {
     const f = recoveryFixture(t)
+    f.project.projectContext = "Review the standalone implementation."
     const stopAtBoundary = () => f.step(() => assert.fail("a graceful stop must not start a reviewer"), undefined, () => true)
     assert.deepEqual(await stopAtBoundary(), { stopReason: "stopped before the next round" })
     assert.deepEqual(fs.readdirSync(path.join(f.root, "runs")), [])
     let originalWork, originalId
     await assert.rejects(f.step(async o => {
+        assert.ok(o.objective.startsWith("Review the standalone implementation.\n\n"))
         originalWork = o.work
         originalId = f.cursor().run
         o.checkpoint({ threadId: "chat-a", turnId: "last-turn", effort: "ultra", model: "mock" })
@@ -617,7 +619,9 @@ test("restart preserves the reviewer and snapshot; minor findings hand off once 
     }), /outage/)
     assert.equal(reportFiles(f.root).length, 0)
     const newer = f.commit("new upstream")
+    f.project.projectContext = "Review the integrated implementation."
     const resumed = await f.step(async o => {
+        assert.ok(o.objective.startsWith("Review the standalone implementation.\n\n"))
         assert.equal(o.work, originalWork)
         assert.equal(f.cursor().run, originalId)
         assert.equal(o.previousThread, "chat-a")
@@ -630,6 +634,7 @@ test("restart preserves the reviewer and snapshot; minor findings hand off once 
     })
     assert.deepEqual(resumed, { verdict: "findings", roundInChat: 1 })
     const second = await f.step(async o => {
+        assert.ok(o.objective.startsWith("Review the integrated implementation.\n\n"))
         assert.notEqual(o.work, originalWork)
         assert.equal(o.previousThread, "chat-a")
         assert.ok(!o.recovering)
@@ -775,12 +780,30 @@ test("both campaign modes wait through long and repeated outages within the orig
             assert.equal(attempts, 1)
         }
     }
-    for (const info of ["usageLimitExceeded", "unauthorized", { responseTooManyFailedAttempts: { httpStatusCode: 429 } },
-        { httpConnectionFailed: { httpStatusCode: 403 } }]) {
+    for (const info of ["usageLimitExceeded", "unauthorized", "cyberPolicy", "bioPolicy", "misalignmentPolicyViolation",
+        { responseTooManyFailedAttempts: { httpStatusCode: 429 } }, { httpConnectionFailed: { httpStatusCode: 403 } }]) {
         await assert.rejects(campaign("start", () => undefined, () => outage({ message: "stream disconnected", codexErrorInfo: info }),
             () => assert.fail("permanent failure must surface")), e => e.retryable === false)
     }
     assert.match(stateLabel(true, { phase: "reconnecting" }), /Waiting to reconnect/)
+})
+
+test("a safety stop surfaces once even if the turn finished while disconnected", async () => {
+    const message = "This content was flagged for possible cybersecurity risk."
+    const stopped = fakeReviewer({ onRequest(method, params, emit) {
+        if (method === "thread/goal/set" && params.status === "active")
+            emit("error", { threadId: params.threadId, turnId: "test-turn", error: { message }, willRetry: true })
+    } })
+    await assert.rejects(stopped.run, error => error.retryable === false && error.message === message)
+    const latest = { id: "this-turn", status: "failed", error: { message, codexErrorInfo: "cyberPolicy" } }
+    const options = { previousThread: "saved", recovering: true, turnBase: "previous-turn", latest }
+    const reconnect = fakeReviewer({ ...options, previousFailure: "stream disconnected" })
+    await assert.rejects(reconnect.run, error => error.retryable === false && error.message === message)
+    assert.ok(!reconnect.calls.some(([method]) => method === "turn/start"))
+    assert.ok(reconnect.checkpoints.some(update => update.turnId === latest.id))
+    const authorized = fakeReviewer({ ...options, savedTurn: latest.id, previousFailure: message })
+    await authorized.run()
+    assert.equal(authorized.calls.filter(([method]) => method === "turn/start").length, 1)
 })
 
 test("a lost start reply adopts only turns after this round's saved boundary", async () => {

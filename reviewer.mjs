@@ -18,7 +18,9 @@ function reviewerError(detail, prefix = "") {
     const status = data?.httpStatusCode ?? Number(statusText?.[1] ?? statusText?.[2])
     const error = new Error(prefix + message)
     if ((status >= 400 && status < 500 && status !== 408) ||
-        ["unauthorized", "badRequest", "usageLimitExceeded", "rateLimitExceeded", "sessionBudgetExceeded", "contextWindowExceeded"].includes(kind) ||
+        ["unauthorized", "badRequest", "usageLimitExceeded", "rateLimitExceeded", "sessionBudgetExceeded", "contextWindowExceeded",
+            "cyberPolicy", "bioPolicy", "misalignmentPolicyViolation"].includes(kind) ||
+        /^This content was flagged for possible cybersecurity risk\b/i.test(message) ||
         /quota exceeded|usage limit|rate limit exceeded|invalid[_ ]grant|token (?:has been )?revoked/i.test(description))
         return Object.assign(error, { retryable: false })
     if (status === 408 || (status >= 500 && status < 600) ||
@@ -119,7 +121,7 @@ export function rpcClient(binary, cwd, log, stopped) {
 
 // The client owns only this one reviewer. It never resumes the supervisor.
 export async function reviewRound({ binary, effort, work, log, objective, stopped, checkpoint, hasResult,
-    previousThread, savedTurn, turnBase, recovering = false, finishOnly = false, recoveryNote, open = rpcClient }) {
+    previousThread, savedTurn, turnBase, previousFailure, recovering = false, finishOnly = false, recoveryNote, open = rpcClient }) {
     if (stopped()) throw new Error(stopped())
     const rpc = open(binary, work, log, stopped)
     let threadId, turnId, failure, goal, lastTurn, armed = false, finishedAt = 0, completed = finishOnly
@@ -154,7 +156,7 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
         if (method === "error") {
             if (turnId && p.turnId && p.turnId !== turnId) return
             const error = reviewerError(p.error)
-            if (!p.willRetry) rememberFailure(error)
+            if (!p.willRetry || error.retryable === false) rememberFailure(error)
             else if (error.retryable && !nativeRetry) nativeRetry = { error, at: Date.now() }
             return
         }
@@ -230,6 +232,15 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
             if (attachingTurn?.id === latest.id) latest = attachingTurn
         }
         attaching = false
+        if (ownsLatest && latest.status === "failed" && latest.error) {
+            // A terminal decision may have arrived offline. Surface it before
+            // issuing more work unless the operator already saw this turn's stop.
+            const error = reviewerError(latest.error)
+            if (error.retryable === false && (latest.id !== savedTurn || error.message !== previousFailure)) {
+                checkpoint({ turnId: latest.id })
+                throw error
+            }
+        }
         if (ownsLatest && latest.status === "completed") {
             try { completed = hasResult(true) } catch { /* A rejected draft needs a turn to repair it. */ }
             if (completed) return await finishGoal()

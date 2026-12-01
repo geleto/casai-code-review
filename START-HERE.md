@@ -43,6 +43,8 @@ A reviewer already running when you install these controls can finish its round 
 
 ## Errors and recovery
 
+`status` shows the original Codex safety message if a review is stopped by a safeguard. The controller waits for the owner's decision on resuming that round.
+
 `status` checks the controller's live lock and its durable record in `state/controller.json`. An operational failure shows **Stopped on error** with its reason. A missing process whose last recorded phase was active shows **Interrupted**. The controller tries to notify the configured chat on a terminal error and when a reviewer completes its first round with no new important findings. `state/last-alert.json` records the reason, run ID, time and queue receipt. A hard shutdown can occur before an alert is sent. The status command still detects the interrupted checkpoint after reboot.
 
 If the laptop loses coverage, leave the controller running. Codex first tries to reconnect its stream. If the controller needs to reconnect, `status` shows **Waiting to reconnect**, the last error, the next attempt and the current time window. It retries after 5 seconds and doubles the interval up to one minute, in both repeating and single-round reviews. An abort or an expired hard deadline ends the wait. The signed-in account, quota and reasoning-effort checks still apply.
@@ -73,4 +75,4 @@ Run `node --test audit.test.mjs` here for the offline control tests. They use di
 
 ## Reusing the controller
 
-For another project, use another checkout of the controller and run `node audit.mjs init <target-checkout>` there. Set the project name, coverage areas and rotating questions in the local `settings.json`. Choose a chat to receive alerts if you want them. Tailor `REVIEW.md` and `STRATEGY.md` to the target's contracts. Each checkout has its own stop control, inbox and history. [Starter review protocol](templates/REVIEW.md) · [Starter tactics](templates/STRATEGY.md)
+For another project, use another checkout of the controller and run `node audit.mjs init <target-checkout>` there. Set the project name, coverage areas and rotating questions in the local `settings.json`. The optional `projectContext` opens each new round's request with a short description of the project and purpose. Resumed rounds keep their original wording. Choose a chat to receive alerts if you want them. Tailor `REVIEW.md` and `STRATEGY.md` to the target's contracts. Each checkout has its own stop control, inbox and history. [Starter review protocol](templates/REVIEW.md) · [Starter tactics](templates/STRATEGY.md)

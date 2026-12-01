@@ -206,7 +206,7 @@ export async function runOne({ root, config, previous, onceRun, deadline, gracef
     const run = path.join(root, "runs", id), work = path.join(run, "work"), source = path.join(run, "source")
     const meta = prior ?? { id, started: iso(), phase: "snapshot", commit: git(config.repo, "rev-parse", "--verify", "HEAD^{commit}"),
         lens: fs.readdirSync(path.join(root, "runs"), { withFileTypes: true }).filter(e => e.isDirectory()).length,
-        roundInChat: next.roundInChat, carryThread: next.carryThread }
+        roundInChat: next.roundInChat, carryThread: next.carryThread, projectContext: config.projectContext }
     meta.until = new Date(deadline).toISOString()
     meta.graceful = graceful
     if (!meta.threadId || !meta.effort) meta.effort = config.effort
@@ -249,17 +249,19 @@ export async function runOne({ root, config, previous, onceRun, deadline, gracef
                 return true
             }
             if (!meta.accepted || meta.goalPending) {
-                const objective = "Complete one independent, review-only round of " + config.name + " on commit " + meta.commit +
+                const objective = (meta.projectContext ? meta.projectContext + "\n\n" : "") +
+                    "Complete one independent, review-only round of " + config.name + " on commit " + meta.commit +
                     " in working directory " + work + ". Use this round's files and frozen source. Read BRIEF.md, REVIEW.md, EVIDENCE.md, FINDINGS.md, STRATEGY.md and the current pending reports before choosing probes. " +
                     "Find important defects, simplifications and improvements. Trace root causes, test shared rules and examine a concrete simplification even when behavior is correct. Cover the fixed protocol and retain reproducible evidence. " +
                     "Give each structured finding an importance of 'important' or 'minor' and explain its consequence in impact. Use verdict 'findings' only if at least one is important. Use 'no-new' for a fully covered round with only minor observations or none. Mention incidental polish briefly and spend the remaining effort on material risks. " +
                     "Update PROGRESS.md after each decisive result and before a long batch. Record commands, receipts, remaining seeds and the next action so an interruption can be resumed. " +
                     "Write result.json last, update NEXT-STRATEGY.md when warranted, then finish this round's goal and turn. The controller selects the next round."
-                const recoveryNote = prior ? "Continue this same unfinished round. Read PROGRESS.md, the existing probes, receipts and any draft. Reuse completed evidence. Recheck an interrupted or unverified step. Address the last recorded issue if relevant: " +
-                    (meta.reason ?? "controller interruption") + (graceful ? ". Finish this round even if the scheduled stop passes." : ". Current hard deadline: " + meta.until) : undefined
+                const recoveryNote = prior ? "Continue this same unfinished round. Read PROGRESS.md, the existing probes, receipts and any draft. Reuse completed evidence. Recheck an interrupted or unverified step." +
+                    (graceful ? " Finish this round even if the scheduled stop passes." : " The current hard deadline is " + meta.until + ".") +
+                    (meta.reason ? "\n\nRecorded outcome of the previous attempt\n" + meta.reason : "") : undefined
                 checkStop()
                 await review({ binary: config.codex, effort: meta.effort, work, log: path.join(run, "codex.log"), objective, stopped,
-                    previousThread: meta.threadId ?? meta.carryThread, savedTurn: meta.turnId, turnBase: meta.turnBase, recovering: Boolean(prior && meta.threadId),
+                    previousThread: meta.threadId ?? meta.carryThread, savedTurn: meta.turnId, turnBase: meta.turnBase, previousFailure: prior?.reason, recovering: Boolean(prior && meta.threadId),
                     finishOnly: Boolean(meta.accepted), recoveryNote, checkpoint, hasResult: accept })
             }
             checkStop()
