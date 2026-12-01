@@ -165,8 +165,11 @@ function coverageRef(home, work, repo, sha, area, ref, checks) {
     return { file, note: ref.point + " — expected " + p.expected + ", observed " + p.actual +
         (ref.run ? " (" + from + "). " + ref.because : ""), fresh: !ref.run }
 }
-export function validate(work, sha, areas, repo) {
-    const r = readJson(path.join(work, "result.json"))
+function verdictFor(findings) {
+    return findings.some(f => f.importance === "important") ? "findings" : "no-new"
+}
+export function validate(work, sha, areas, repo, acceptedHash) {
+    const raw = read(path.join(work, "result.json")), r = JSON.parse(raw)
     if (r.verdict === "incomplete") throw new Error("Reviewer marked this round incomplete: " + r.summary)
     if (r.commit !== sha || !["findings", "no-new"].includes(r.verdict)) throw new Error("Wrong commit or unfinished verdict")
     for (const field of ["summary", "next"]) string(r[field], field)
@@ -179,9 +182,12 @@ export function validate(work, sha, areas, repo) {
         if (!named(check.id) || checks.has(check.id)) throw new Error("Invalid or repeated check ID")
         checks.set(check.id, { check, receipt: loadCheck(work, check) })
     }
-    const keys = new Set()
+    const keys = new Set(), alreadyAccepted = acceptedHash && digest(raw) === acceptedHash
     for (const f of array(r.findings, "findings")) {
         if (!["defect", "simplification", "improvement"].includes(f.kind)) throw new Error("Missing finding kind")
+        // Preserve the decision on an exact draft already accepted by an older controller.
+        if (f.importance === undefined && alreadyAccepted) f.importance = "important"
+        if (!["important", "minor"].includes(f.importance)) throw new Error("Rate each finding's importance as important or minor and explain it in impact")
         for (const k of ["key", "title", "impact", "location", "contract", "cause", "program", "schedule", "expected", "actual", "control", "fix"])
             string(f[k], k)
         if (!named(f.key) || keys.has(f.key)) throw new Error("Invalid or repeated mechanism key")
@@ -210,7 +216,7 @@ export function validate(work, sha, areas, repo) {
         }
     }
     if (r.design.experiment) trials.set(null, experiment(work, sha, checks, r.design.experiment, false))
-    if ((r.verdict === "findings") !== Boolean(r.findings.length)) throw new Error("Verdict and findings disagree")
+    if (r.verdict !== verdictFor(r.findings)) throw new Error("Verdict and findings disagree about whether a finding is important")
     const home = path.resolve(work, "../../..")
     const excerpts = new Map()
     for (const area of areas) {
@@ -285,23 +291,24 @@ export function publish(home, run, r, meta, config, classification = classifyFin
     const work = path.join(run, "work"), { checks, coverage, trials } = r.verified
     const { novel, repeated, reopens } = classification
     const known = [...r.known, ...repeated.map(f => "Previously registered mechanism " + f.key + ". " + f.actual + " " + link(path.join(work, f.probe), "This round's evidence"))]
-    const verdict = novel.length ? "findings" : "no-new"
+    const verdict = verdictFor(novel)
     const summary = r.findings.length && !novel.length ? "All reproduced mechanisms were already recorded. " + r.summary : r.summary
     const h = { id: meta.id, commit: meta.commit, verdict, roundInChat: meta.roundInChat, keys: novel.map(f => f.key), kinds: novel.map(f => f.kind),
+        minorKeys: novel.filter(f => f.importance === "minor").map(f => f.key),
         reopens, corroborates: repeated.map(f => f.key), summary, next: r.next, resultHash: digest(read(path.join(work, "result.json"))),
         receipts: Object.fromEntries([...checks].map(([id, {check}]) => [id, digest(fs.readFileSync(evidence(work, check.receipt)))])) }
     const lines = ["<!-- codex-review " + JSON.stringify(h) + " -->", "# " + config.name + " review " + meta.id, "",
-        "**" + verdict + "** on " + meta.commit, "", summary, "",
+        (verdict === "findings" ? "**New important findings**" : "**No new important findings**") + " on " + meta.commit, "", summary, "",
         "Reviewer thread \x60" + meta.threadId + "\x60. " + meta.model + " (" + meta.effort + "). " + link(work, "Probes and original result") + ".", ""]
-    if (meta.roundInChat) lines.push("Round " + meta.roundInChat + " in this chat." +
-        (verdict === "no-new" && meta.roundInChat === 1 ? " This first round found no new actionable issue or improvement and meets the campaign's stop condition." : ""), "")
+    if (meta.roundInChat) lines.push("Round " + meta.roundInChat + " for this reviewer." +
+        (verdict === "no-new" && meta.roundInChat === 1 ? " This first round meets the campaign's stop condition." : ""), "")
     function showTrial(t, patch) {
         lines.push("**Deletion experiment.** " + t.removed + " Shared owner: " + t.owner + ". Outcome: " + t.outcome + ".", "",
             link(patch, "Tested patch") + " · " + link(path.join(work, checks.get(t.baseline).check.receipt), "Baseline") + " · " +
             link(path.join(work, checks.get(t.trial).check.receipt), "Trial") + ". Checkpoints: " + t.point + " and " + t.opposite + ".", "")
     }
     for (const f of novel) {
-        lines.push("## " + f.title, "", "\x60" + f.key + "\x60 · " + f.kind + " · " + f.impact, "",
+        lines.push("## " + f.title, "", "\x60" + f.key + "\x60 · " + f.importance + " · " + f.kind + " · " + f.impact, "",
         f.location, "", f.contract, "", "**Underlying cause.** " + f.cause, "", "\x60\x60\x60", f.program, "\x60\x60\x60", "", f.schedule, "",
         "**Expected.** " + f.expected, "", "**Observed.** " + f.actual, "", "**Opposite control.** " + f.control, "",
         "**Proposed change and what it replaces.** " + f.fix, "", link(path.join(work, f.probe), "Evidence"), "")

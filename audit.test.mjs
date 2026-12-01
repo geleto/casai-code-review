@@ -94,7 +94,7 @@ function fixture(t) {
     return home
 }
 function exampleResult(commit = sha) {
-    const f = { key: "share-one-decision", kind: "simplification", title: "Use the same width decision", impact: "One fewer duplicated condition",
+    const f = { key: "share-one-decision", kind: "simplification", importance: "important", title: "Use the same width decision", impact: "Both readers now share the boundary decision that previously diverged",
         location: "fixture.js:4, fixture.js:18", contract: "Both readers use the same width", cause: "Two readers encode identical arithmetic",
         program: "Front/back reads at the boundary", schedule: "Hold width, then decide it", expected: "Both answer 1",
         actual: "Both answer 1 using separate arithmetic", control: "Offset from the boundary changes both readers' answer", fix: "Retire second arithmetic rule", probe: "probe.mjs",
@@ -123,6 +123,11 @@ function round(home, id) {
     save(path.join(work, "result.json"), result)
     const meta = { id, commit: sha, model: "mock", threadId: "mock", effort: "ultra" }
     return { run, work, result, meta, release: () => publish(home, run, validate(work, sha, config.coverage), meta, config) }
+}
+function minorFinding(key) {
+    const f = exampleResult().findings[0]
+    return { ...f, key, kind: "improvement", importance: "minor", title: "Simpler diagnostic wording",
+        impact: "A wording change in an optional diagnostic", experiment: undefined }
 }
 test("a design-only finding reaches the inbox, retains evidence and cannot be archived before disposition", t => {
     const home = fixture(t), a = round(home, "one")
@@ -164,6 +169,9 @@ test("incomplete, wrong-revision and unsupported reports stay in scratch", t => 
     rejected(r => { r.verdict = "incomplete" }, /incomplete/)
     rejected(r => { r.commit = "b".repeat(40) }, /Wrong commit/)
     rejected(r => { r.verdict = "no-new" }, /disagree/)
+    rejected(r => { delete r.findings[0].importance }, /importance/)
+    rejected(r => { r.findings[0].importance = "medium" }, /importance/)
+    rejected(r => { r.findings[0].importance = "minor" }, /disagree/)
     rejected(r => { delete r.design }, /design/)
     rejected(r => { delete r.findings[0].cause }, /cause/)
     rejected(r => { delete r.coverage.lifetime }, /lifetime/)
@@ -173,6 +181,31 @@ test("incomplete, wrong-revision and unsupported reports stay in scratch", t => 
     rejected(r => { r.checks[0].probe = "../outside" }, /under the evidence directory/)
     fs.writeFileSync(path.join(a.work, "empty"), "")
     rejected(r => { r.findings[0].probe = "empty" }, /nonempty/)
+})
+test("minor findings stay visible and an initial round with only minor findings stops", t => {
+    const home = fixture(t), a = round(home, "only-minor")
+    a.meta.roundInChat = 1
+    a.result.findings = [minorFinding("diagnostic-wording")]
+    a.result.verdict = "no-new"
+    save(path.join(a.work, "result.json"), a.result)
+    const report = read(a.release()), header = publishedReport(home, a.meta.id)
+    assert.match(report, /\*\*No new important findings\*\*/)
+    assert.match(report, /minor · improvement/)
+    assert.deepEqual(header.minorKeys, ["diagnostic-wording"])
+    assert.deepEqual(header.keys, header.minorKeys)
+    save(path.join(a.run, "run.json"), {...a.meta, handoffComplete: true})
+    assert.deepEqual(nextRound(home, a.meta.id), {concluded: true})
+})
+test("an already accepted pre-rating draft can finish, while an edited or new draft must rate its findings", t => {
+    const a = round(fixture(t), "legacy"), file = path.join(a.work, "result.json")
+    delete a.result.findings[0].importance
+    save(file, a.result)
+    const accepted = digest(read(file))
+    assert.throws(a.release, /importance/)
+    assert.equal(validate(a.work, sha, config.coverage, undefined, accepted).findings[0].importance, "important")
+    a.result.summary += " Edited."
+    save(file, a.result)
+    assert.throws(() => validate(a.work, sha, config.coverage, undefined, accepted), /importance/)
 })
 test("a genuine no-new round preserves the rejected design idea and evidence", t => {
     const h = fixture(t), a = round(h, "one")
@@ -292,7 +325,7 @@ test("published coverage can cross an unrelated commit, but cannot outlive a cha
     c.result.coverage.lifetime = [entry]
     assert.throws(c.verified,/inputs changed/)
 })
-test("the same portable witness reopens a fixed key once and a first-round recurrence continues its chat", t => {
+test("a recurrence needs the original fixing replay at either importance, and an important one continues its reviewer", t => {
     const home = fixture(t), {repo,write,commit} = sampleRepo(home)
     write("subject.mjs",faulty)
     const old = commit("first bug"), checkedOld = path.join(home,"old")
@@ -318,6 +351,11 @@ test("the same portable witness reopens a fixed key once and a first-round recur
     assert.match(read(before.release()),/"verdict":"no-new"/)
     const a = prepare("regressed",later,repo)
     assert.throws(a.release,/need the same witness passing/)
+    a.result.findings[0].importance = "minor"
+    a.result.verdict = "no-new"
+    assert.throws(a.release,/need the same witness passing/)
+    a.result.findings[0].importance = "important"
+    a.result.verdict = "findings"
     assert.equal(publishedReport(home,"regressed"),undefined)
     a.result.findings[0].replay.fixed = "previous-fix"
     a.result.checks.push({id:"previous-fix",probe:"probe.mjs",receipt:"fixed.json"})
@@ -530,14 +568,13 @@ function recoveryFixture(t) {
         stopped: () => undefined, record: v => save(stateFile, v), review, notify })
     return { root, first, cursor, commit, step }
 }
-function resultFor(opts, verdict = "findings") {
+function resultFor(opts, edit = () => {}) {
     const meta = readJson(path.join(opts.work, "..", "run.json")), r = exampleResult(meta.commit)
-    r.verdict = verdict
-    if (verdict === "no-new") { r.findings = []; r.summary = "No new finding" }
+    edit(r)
     writeFixtureEvidence(opts.work, meta.commit)
     save(path.join(opts.work, "result.json"), r)
 }
-test("restart uses the same round, snapshot, chat and journal; subsequent rounds follow the canonical verdict", async t => {
+test("restart preserves the reviewer and snapshot; minor findings hand off once and then stop", async t => {
     const f = recoveryFixture(t)
     let originalWork, originalId
     await assert.rejects(f.step(async o => {
@@ -545,7 +582,7 @@ test("restart uses the same round, snapshot, chat and journal; subsequent rounds
         originalId = f.cursor().run
         o.checkpoint({ threadId: "chat-a", turnId: "last-turn", effort: "ultra", model: "mock" })
         fs.writeFileSync(path.join(o.work, "PROGRESS.md"), "Seeds 1–50 done. Resume at 51.")
-        resultFor(o)
+        resultFor(o, r => r.findings.push(minorFinding("first-minor")))
         throw new Error("simulated outage before turn completion")
     }), /outage/)
     assert.equal(reportFiles(f.root).length, 0)
@@ -568,14 +605,18 @@ test("restart uses the same round, snapshot, chat and journal; subsequent rounds
         assert.ok(!o.recovering)
         assert.equal(git(path.join(o.work, "..", "source"), "rev-parse", "HEAD"), newer)
         o.checkpoint({ threadId: o.previousThread, effort: "ultra", model: "mock" })
-        resultFor(o) // Same mechanism as the published prior report.
+        // The important mechanism is already known. The only new one is minor.
+        resultFor(o, r => r.findings.push(minorFinding("second-minor")))
         assert.ok(o.hasResult())
     })
     assert.deepEqual(second, { verdict: "no-new", roundInChat: 2 })
     const third = await f.step(async o => {
         assert.equal(o.previousThread, undefined)
         o.checkpoint({ threadId: "chat-b", effort: "ultra", model: "mock" })
-        resultFor(o, "no-new")
+        resultFor(o, r => {
+            r.findings = [minorFinding("third-minor")]
+            r.verdict = "no-new"
+        })
         assert.ok(o.hasResult())
     }, () => assert.fail("the terminal alert covers the final report"))
     assert.deepEqual(third, { verdict: "no-new", roundInChat: 1 })
@@ -619,7 +660,7 @@ test("error and first-round stop alerts are durable even when supervisor wake fa
     }
     assert.match(stateLabel(false, {phase: "reviewing"}), /Interrupted/)
     assert.match(stateLabel(false, {phase: "failed"}), /error/)
-    assert.match(stateLabel(false, {phase: "converged"}), /first-round/)
+    assert.match(stateLabel(false, {phase: "converged"}), /first round with no new important findings/)
     assert.equal(stateLabel(false, undefined), "Stopped")
 })
 test("native resume uses the saved reviewer, pins Ultra and reuses acknowledged or live turns", async () => {
@@ -670,7 +711,7 @@ test("public commands recover an abrupt controller exit and deliver first-round 
         " }",
         " if (!o.recovering || o.previousThread !== 'survivor' || fs.readFileSync(state, 'utf8') !== o.work || !fs.readFileSync(journal, 'utf8').includes('51')) throw new Error('lost the recovery checkpoint')",
         " const r = JSON.parse(fs.readFileSync(path.join(root, 'template.json')))",
-        " r.commit = JSON.parse(fs.readFileSync(path.join(o.work, '..', 'run.json'))).commit; r.verdict = 'no-new'; r.findings = [];",
+        " r.commit = JSON.parse(fs.readFileSync(path.join(o.work, '..', 'run.json'))).commit; r.verdict = 'no-new'; r.findings[0].importance = 'minor';",
         " for (const [name, contents] of Object.entries(JSON.parse(fs.readFileSync(path.join(root, 'artifacts.json'))))) fs.writeFileSync(path.join(o.work,name), contents.replaceAll('a'.repeat(40),r.commit));",
         " fs.writeFileSync(path.join(o.work, 'result.json'), JSON.stringify(r));",
         " if (!o.hasResult()) throw new Error('missing validation')",
@@ -704,7 +745,7 @@ test("public commands recover an abrupt controller exit and deliver first-round 
         assert.ok(!fs.existsSync(path.join(root, "state", "last-alert.json")))
         f.commit("committed during outage")
         ok("start")
-        const done = await waitStatus("Stopped after a first-round")
+        const done = await waitStatus("Stopped after a first round with no new important findings")
         assert.ok(done.includes(firstClean))
         const state = readJson(path.join(root, "state", "controller.json"))
         assert.equal(state.run, old.run)
@@ -712,6 +753,7 @@ test("public commands recover an abrupt controller exit and deliver first-round 
         assert.equal(state.until, old.until)
         assert.equal(reportFiles(root).length, 1)
         assert.match(read(reportFiles(root)[0]), /campaign's stop condition/)
+        assert.match(ok("findings"), /minor simplification \| share-one-decision/)
         assert.match(ok("check", old.run), /Evidence checks passed/)
         assert.equal(readJson(path.join(root, "state", "last-alert.json")).phase, "converged")
         assert.match(command("start").text, /--new/)

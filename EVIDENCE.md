@@ -33,7 +33,9 @@ The tool records Git HEAD, tracked patch digest, untracked-file status, Node ver
 
 ## Report structure
 
-Use `commit`, `verdict`, `summary`, `design` (`pattern`, `candidate`, `evaluation`), `findings`, `coverage`, `checks`, `known`, `gaps`, `blockingGaps`, `questions` and `next`. The last four lists hold plain strings, and `next` names a different falsifiable experiment. For `incomplete` the commit, verdict and concrete summary suffice. A completed report uses `findings` or `no-new`, covers every configured area and has an empty `blockingGaps` list.
+Use `commit`, `verdict`, `summary`, `design` (`pattern`, `candidate`, `evaluation`), `findings`, `coverage`, `checks`, `known`, `gaps`, `blockingGaps`, `questions` and `next`. The four fields `known`, `gaps`, `blockingGaps` and `questions` are lists of strings. `next` names a different falsifiable experiment. For `incomplete` the commit, verdict and concrete summary suffice. A completed report covers every configured area and has an empty `blockingGaps` list.
+
+Set `verdict` to `findings` when the draft includes an important finding. Set it to `no-new` for **no new important findings**, including rounds with only minor findings. At publication the controller applies the same rule to new findings and proven recurrences after deduplication. A known important finding plus a new minor one yields `no-new`.
 
 From the round’s `work` directory, run `node ../../../audit.mjs check` to validate your saved `result.json` before handing it over. From the audit folder use `node audit.mjs check RUN-ID`. This read-only command runs the same evidence and ledger checks as publication. It takes no model turn and invokes no probes.
 
@@ -43,7 +45,7 @@ Register retained checks once, for example:
 {"id":"early","probe":"probe.mjs","receipt":"base.json"}
 ```
 
-Use the coverage keys from the round?s settings. The starter profile uses `progress`, `ordering and repair`, `representation and identity`, `ownership`, `work` and `method and cursor surface`. Each maps to a nonempty list of evidence references. The following are alternative *entries in one area's list*.
+Use the coverage keys configured for this round. The starter profile uses `progress`, `ordering and repair`, `representation and identity`, `ownership`, `work` and `method and cursor surface`. Each maps to a nonempty list of evidence references. The following are alternative *entries in one area's list*.
 
 ```json
 [{"check":"early","point":"held-tail"}]
@@ -57,7 +59,9 @@ A fresh checkpoint must belong to that area on the audited SHA. One probe may pr
 
 ## Findings and regressions
 
-Every finding includes `kind` (`defect`, `simplification`, or `improvement`), `key`, `title`, `impact`, `location`, `contract`, `cause`, `program`, `schedule`, `expected`, `actual`, `control`, `fix` and relative `probe`. A defect adds `"replay":{"check":"early","point":"held-tail","opposite":"ambiguous-tail"}`. The first point must fail and the distinct opposite must pass. Capture another defect separately if it needs another checkpoint.
+Every structured finding includes `kind` (`defect`, `simplification`, or `improvement`), `importance` (`important` or `minor`), `key`, `title`, `impact`, `location`, `contract`, `cause`, `program`, `schedule`, `expected`, `actual`, `control`, `fix` and relative `probe`. Use `impact` to explain the observed consequence and why it merits that rating. Judge severity by the consequence under the target's contracts. A one-line fix can restore a critical guarantee. Rate a simplification as important when the deletion trial shows a material reduction in repeated work, duplicate decisions or maintenance risk.
+
+Record incidental polish briefly in `summary` if useful. Focus experiments on material risks. A formal minor finding remains visible to the supervisor and keeps the usual evidence requirements. A defect of either importance adds `"replay":{"check":"early","point":"held-tail","opposite":"ambiguous-tail"}`. The first point must fail and the distinct opposite must pass. Capture another defect separately if it needs another checkpoint.
 
 For a recurrence, retain the same key and add `"fixed":"previous-fix"` inside `replay`. Register `previous-fix` as a second check using the exact same probe and case on a clean checkout of the ledger's fixing commit. Both points must pass there. An unproved recurrence on a post-fix revision keeps the round incomplete. A pre-fix reproduction corroborates the old finding. Repeated reports for an already reopened episode corroborate it. When the supervisor closes the episode, keep the fixing SHA in the last ledger column and retain the earlier report and repair history.
 
@@ -73,4 +77,4 @@ Classify a recommendation that relies on removing duplicate handling as `kind: "
 {"baseline":"early","trial":"without-duplicate","point":"normal-selection","opposite":"unchanged-width","removed":"The second subscription in the named reader","owner":"The source selection fact that now wakes both readers","outcome":"supports"}
 ```
 
-For a refuted idea, attach the experiment to `design` with `"outcome":"refutes"`. One of the named points must fail on the scratch change; retain the observation that requires a separate path. A round can report no new finding after rejecting a simplification this way.
+For a refuted idea, attach the experiment to `design` with `"outcome":"refutes"`. One of the named points must fail on the scratch change; retain the observation that requires a separate path. A round can report no new important findings after rejecting a simplification this way.

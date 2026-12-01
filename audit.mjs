@@ -18,7 +18,7 @@ const delay = ms => new Promise(done => setTimeout(done, ms))
 const iso = () => new Date().toISOString()
 const settings = () => readJson(path.join(home, "settings.json"))
 const maybeJson = f => { const v = maybe(f); return v && JSON.parse(v) }
-export const firstClean = "No new defects, simplifications or improvements in this chat's first round"
+export const firstClean = "No new important findings in this reviewer's first round"
 export function stopReason(requested, deadline, stopAt, now = Date.now()) {
     if (stopAt >= requested) return "stop requested"
     if (now >= deadline) return "time window ended"
@@ -58,7 +58,7 @@ async function status() {
 export function stateLabel(running, info) {
     if (running) return "Running"
     if (info?.phase === "failed") return "Stopped on error"
-    if (info?.phase === "converged") return "Stopped after a first-round no-new report"
+    if (info?.phase === "converged") return "Stopped after a first round with no new important findings"
     if (info && info.phase !== "stopped") return "Interrupted — controller is no longer running"
     return "Stopped"
 }
@@ -94,7 +94,8 @@ export function terminalAlert(root, config, info, send = queue) {
 
 function makeBrief(home, run, meta, deps, number, config) {
     const work = path.join(run, "work"), known = inventory(home)
-    const list = known.rows.map(r => "- " + r.file + " | " + r.commit + " | " + r.verdict + " | " + r.keys.join(", ") +
+    const list = known.rows.map(r => "- " + r.file + " | " + r.commit + " | " + r.verdict + " | " +
+        r.keys.map(key => r.minorKeys?.includes(key) ? key + " (minor)" : key).join(", ") +
         " | " + r.summary + (r.disposition ? " | Supervisor: " + r.disposition : "") + (r.next ? " | Next: " + r.next : ""))
     const history = fs.readdirSync(path.join(home, "runs"), { withFileTypes: true }).filter(e => e.isDirectory() && e.name !== meta.id)
         .map(e => maybeJson(path.join(home, "runs", e.name, "run.json"))).filter(Boolean).sort((a, b) => a.id.localeCompare(b.id)).slice(-6)
@@ -129,7 +130,7 @@ export function nextRound(root, priorId) {
 }
 
 function inspectRound(root, work, meta, config) {
-    const result = validate(work, meta.commit, config.coverage, config.repo)
+    const result = validate(work, meta.commit, config.coverage, config.repo, meta.accepted)
     return { result, classification: classifyFindings(root, result, meta, config) }
 }
 
@@ -181,7 +182,8 @@ export async function runOne({ root, config, previous, deadline, stopped, record
             if (!meta.accepted) {
                 const objective = "Complete one independent, review-only round of " + config.name + " on commit " + meta.commit +
                     " in working directory " + work + ". Use this round's files and frozen source. Read BRIEF.md, REVIEW.md, EVIDENCE.md, FINDINGS.md, STRATEGY.md and the current pending reports before choosing probes. " +
-                    "Find defects, simplifications and improvements. Trace root causes, test shared rules and examine a concrete simplification even when behavior is correct. Cover the fixed protocol and retain reproducible evidence. " +
+                    "Find important defects, simplifications and improvements. Trace root causes, test shared rules and examine a concrete simplification even when behavior is correct. Cover the fixed protocol and retain reproducible evidence. " +
+                    "Give each structured finding an importance of 'important' or 'minor' and explain its consequence in impact. Use verdict 'findings' only if at least one is important. Use 'no-new' for a fully covered round with only minor observations or none. Mention incidental polish briefly and spend the remaining effort on material risks. " +
                     "Update PROGRESS.md after each decisive result and before a long batch. Record commands, receipts, remaining seeds and the next action so an interruption can be resumed. " +
                     "Write result.json last, update NEXT-STRATEGY.md when warranted, then finish this round's goal and turn. The controller selects the next round."
                 const recoveryNote = prior ? "Continue this same unfinished round. Read PROGRESS.md, the existing probes, receipts and any draft. Reuse completed evidence. Recheck an interrupted or unverified step. Address the last recorded issue if relevant: " +
@@ -329,7 +331,10 @@ export async function main(args) {
         const recorded = ledger(home)
         console.log(read(path.join(home, "FINDINGS.md")).trimEnd())
         for (const row of inventory(home).rows) row.keys.forEach((key, i) => {
-            if (!recorded.has(key)) console.log("Reported, awaiting triage |", row.kinds?.[i] ?? "finding", "|", key, "| Codex |", row.commit, "|", row.file)
+            if (recorded.has(key)) return
+            const kind = row.kinds?.[i] ?? "finding"
+            const label = row.minorKeys ? (row.minorKeys.includes(key) ? "minor " : "important ") + kind : kind
+            console.log("Reported, awaiting triage |", label, "|", key, "| Codex |", row.commit, "|", row.file)
         })
         return
     }

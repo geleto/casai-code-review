@@ -20,4 +20,6 @@ Each round examines at least one concrete design question. Name the operations a
 
 Follow `EVIDENCE.md` for the result format and checkout-based replay commands. Write `result.json` last. Report a confirmed defect with its failing checkpoint and passing opposite control. For a recurrence, show that the exact same witness passed on the recorded fixing commit. Put unresolved required checks in `blockingGaps`, optional limits in `gaps` and genuine design decisions in `questions`.
 
-Use `findings` for actionable defects or improvements, `no-new` for a fully covered round with none, and `incomplete` when an obligation is still open. Where useful, leave a revised playbook in `NEXT-STRATEGY.md`. The controller applies it after publication.
+Rate each structured finding `important` or `minor` and explain the demonstrated consequence in `impact`. Prioritize broken supported behavior, failures of required progress, meaningful cost or retention, and tested simplifications that remove a recurring cause of defects. A cosmetic change or a negligible saving can be mentioned briefly in `summary`. Spend the rest of the round on higher-impact questions.
+
+Use `findings` when an important finding is present, `no-new` for a fully covered round with no new important findings (including minor-only rounds), and `incomplete` when an obligation is still open. Where useful, leave a revised playbook in `NEXT-STRATEGY.md`. The controller applies it after publication.
