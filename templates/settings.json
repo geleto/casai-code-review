@@ -5,6 +5,7 @@
   "repo": "",
   "codex": "codex",
   "supervisor": "",
+  "autoSubmitFeedback": false,
   "roundMinutes": 45,
   "coverage": [
     "progress",

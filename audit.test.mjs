@@ -10,6 +10,7 @@ import { archive, checkSource, freeze, inventory, ledger, publish, publishedRepo
     reportFiles, updateStrategy, validate } from "./reports.mjs"
 import { campaign, endTime, firstClean, launchOptions, nextRound, runOne, stateLabel, stopReason, terminalAlert } from "./audit.mjs"
 import { reviewRound, rpcClient } from "./reviewer.mjs"
+import { incidentLog, markIncidentSent, previewIncident, recordIncident, submitIncident, writeIncompleteLog } from "./incidents.mjs"
 
 const config = { name: "Example feature", coverage: ["outcomes", "lifetime"] }
 function temporary(t) {
@@ -48,7 +49,7 @@ test("public setup initializes a stopped checkout and keeps local settings and e
     fs.mkdirSync(review)
     git(review, "init", "-q")
     const source = path.dirname(fileURLToPath(import.meta.url))
-    for (const file of [".gitignore", "audit.mjs", "reports.mjs", "evidence.mjs", "reviewer.mjs", "templates"])
+    for (const file of [".gitignore", "audit.mjs", "reports.mjs", "evidence.mjs", "reviewer.mjs", "incidents.mjs", "templates"])
         fs.cpSync(path.join(source, file), path.join(review, file), { recursive: true })
     const target = sampleRepo(root)
     const revision = target.commit("target")
@@ -62,6 +63,7 @@ test("public setup initializes a stopped checkout and keeps local settings and e
     assert.deepEqual(fs.readdirSync(path.join(review, "state")), [])
     const settingsFile = path.join(review, "settings.json"), local = readJson(settingsFile)
     assert.equal(path.resolve(local.repo), target.repo)
+    assert.equal(local.autoSubmitFeedback, false)
     assert.equal(local.effort, "ultra")
     assert.equal(local.supervisor, "")
     local.supervisor = "operator-selected-route"
@@ -70,7 +72,8 @@ test("public setup initializes a stopped checkout and keeps local settings and e
     command("init", target.repo)
     assert.deepEqual(readJson(settingsFile), local)
     assert.equal(read(path.join(review, "STRATEGY.md")), "Operator's local notes")
-    const privateFiles = ["settings.json", "FINDINGS.md", "STRATEGY.md", "REVIEW.md", "reports/pending.md",
+    assert.match(command("incomplete"), /No outstanding handoffs/)
+    const privateFiles = ["settings.json", "FINDINGS.md", "STRATEGY.md", "REVIEW.md", "INCOMPLETE.md", "reports/pending.md",
         "runs/source.js", "state/controller.json", "sources/original.md", "dependencies/entry", ".env", "templates/local.json"]
     const ignored = git(review, "check-ignore", "--no-index", "--", ...privateFiles).split(/\r?\n/)
     assert.deepEqual(ignored, privateFiles)
@@ -497,7 +500,7 @@ test("transient launch failures retry once and reported effort mismatch ends the
     const mismatch = () => { throw new Error("Reasoning effort mismatch") }
     await assert.rejects(campaign("start", () => undefined, mismatch, () => assert.fail("must not start another chat")), /Reasoning effort mismatch/)
 })
-function fakeReviewer({ effort = "ultra", repliedEffort = effort, outcome = "completed", stopOnGoal, ready = true, previousThread, resumeError, latest, recovering, savedTurn, turnBase, previousFailure, live, onRequest } = {}) {
+function fakeReviewer({ effort = "ultra", repliedEffort = effort, outcome = "completed", stopOnGoal, ready = true, previousThread, resumeError, latest, recovering, savedTurn, turnBase, previousFailure, live, onRequest, nativeSafetyCheck, inspectSafety } = {}) {
     const calls = [], events = new Set(), checkpoints = []
     let stop, closed = false
     const open = () => ({
@@ -526,7 +529,7 @@ function fakeReviewer({ effort = "ultra", repliedEffort = effort, outcome = "com
         }
     })
     return { calls, checkpoints, closed: () => closed, run: () => reviewRound({ effort, work: "fixture/work", objective: "offline fixture",
-        previousThread, recovering, savedTurn, turnBase, previousFailure, recoveryNote: recovering ? "Read PROGRESS.md" : undefined,
+        previousThread, recovering, savedTurn, turnBase, previousFailure, nativeSafetyCheck, inspectSafety, recoveryNote: recovering ? "Read PROGRESS.md" : undefined,
         open, stopped: () => stop, checkpoint: v => checkpoints.push(v), hasResult: () => ready }) }
 }
 test("the thread, turn and report use the selected reasoning effort", async () => {
@@ -591,8 +594,8 @@ function recoveryFixture(t) {
     const project = { ...config, repo, roundMinutes: 5, lenses: ["one"], effort: "ultra" }
     const deadline = Date.now() + 3600000, first = commit("baseline")
     const cursor = () => fs.existsSync(stateFile) ? readJson(stateFile) : {}
-    const step = (review, notify = () => "notified", stopAfterRound) => runOne({ root, config: project, previous: cursor().run, deadline,
-        stopped: () => undefined, stopAfterRound, record: v => save(stateFile, v), review, notify })
+    const step = (review, notify = () => "notified", stopAfterRound, upload) => runOne({ root, config: project, previous: cursor().run, deadline,
+        stopped: () => undefined, stopAfterRound, record: v => save(stateFile, v), review, notify, upload })
     return { root, first, cursor, commit, step, project }
 }
 function resultFor(opts, edit = () => {}) {
@@ -806,6 +809,197 @@ test("a safety stop surfaces once even if the turn finished while disconnected",
     assert.equal(authorized.calls.filter(([method]) => method === "turn/start").length, 1)
 })
 
+test("inspection follows one provider-native retry on its own live turn and never resubmits the review", async () => {
+    const warning = { message: "provider safety decision", codex_error_info: "cyber_policy" }
+    for (const outcome of ["completed", "second warning", "failed", "different turn", "lost status", "terminal"]) {
+        const records = []
+        const trial = fakeReviewer({ inspectSafety: (e, state) => records.push([e.safetyCode, state]), onRequest(method, p, emit) {
+            const event = { threadId: "reviewer-only", turnId: "test-turn", error: warning, willRetry: outcome !== "terminal" }
+            if (method === "thread/goal/set" && p.status === "active") {
+                emit("error", event)
+                return { goal: { status: "active" } }
+            }
+            if (method === "thread/turns/list") {
+                if (outcome === "lost status") throw Object.assign(new Error("stream disconnected"), { retryable: true })
+                if (outcome === "second warning") emit("error", event)
+                if (outcome === "completed")
+                    emit("turn/completed", { threadId: event.threadId, turn: { id: event.turnId, status: "completed" } })
+                return { data: [{ id: outcome === "different turn" ? "other" : event.turnId,
+                    status: outcome === "failed" ? "failed" : "inProgress" }] }
+            }
+        } })
+        if (outcome === "completed") await trial.run()
+        else await assert.rejects(trial.run, e => e.safetyCode === "cyber_policy" && e.retryable === false)
+        assert.equal(trial.calls.filter(([method]) => method === "turn/start").length, 1)
+        assert.equal(trial.calls.filter(([method]) => method === "thread/turns/list").length, outcome === "terminal" ? 0 : 1)
+        assert.equal(records.length, outcome === "terminal" ? 0 : outcome === "completed" ? 2 : 1)
+    }
+    const nativeSafetyCheck = { turn: "old", message: warning.message, code: "cyber_policy" }
+    const reboot = fakeReviewer({ previousThread: "saved", recovering: true, savedTurn: "old", nativeSafetyCheck,
+        previousFailure: "stream disconnected", latest: { id: "old", status: "failed", error: warning } })
+    await assert.rejects(reboot.run, e => e.safetyCode === "cyber_policy")
+    assert.ok(!reboot.calls.some(([method]) => method === "turn/start"))
+    const live = fakeReviewer({ previousThread: "saved", recovering: true, savedTurn: "old", nativeSafetyCheck, live: true,
+        latest: { id: "old", status: "inProgress" }, onRequest(method, p, emit) {
+            if (method === "thread/goal/get") {
+                emit("turn/completed", { threadId: p.threadId, turn: { id: "old", status: "completed" } })
+                return { goal: { status: "complete" } }
+            }
+        } })
+    await live.run()
+    assert.ok(!live.calls.some(([method, p]) => method === "turn/start" || (method === "thread/goal/set" && p.status === "active")))
+})
+
+test("the incident log groups matching activities, keeps each turn, and stays outside report publication", async t => {
+    const f = recoveryFixture(t)
+    const error = Object.assign(new Error("provider decision"), { retryable: false, safetyCode: "cyber_policy" })
+    await assert.rejects(f.step(o => {
+        fs.writeFileSync(path.join(o.work, "PROGRESS.md"), "Current check: Last element of concat\n")
+        o.checkpoint({ threadId: "thread", turnId: "first", model: "fixture" })
+        throw error
+    }), /provider decision/)
+    const meta = readJson(path.join(f.root, "runs", f.cursor().run, "run.json"))
+    assert.match(read(path.join(f.root, "INCOMPLETE.md")), /Last element of concat/)
+    const event = { project: f.project.name, code: error.safetyCode, message: error.message, outcome: "Stopped" }
+    recordIncident(f.root, meta, event)
+    recordIncident(f.root, meta, { ...event, turn: "second" })
+    recordIncident(f.root, meta, { ...event, turn: "third", activity: "Cursor return" })
+    const log = incidentLog(f.root)
+    assert.equal(read(path.join(f.root, "INCIDENTS.md")), log)
+    assert.equal(log.match(/^## /gm).length, 2)
+    assert.match(log, /2 occurrences/)
+    assert.match(log, /Turn `first`/)
+    assert.match(log, /Turn `second`/)
+    const id = log.split("## Last element of concat")[1].match(/Case `([a-f0-9]+)`/)[1]
+    markIncidentSent(f.root, id)
+    recordIncident(f.root, meta, { ...event, turn: "fourth" })
+    const after = incidentLog(f.root)
+    assert.equal(after.match(/Feedback pending/g).length, 1)
+    assert.equal(after.match(/Marked sent /g).length, 1)
+    assert.match(after, /3 occurrences/)
+    assert.throws(() => markIncidentSent(f.root, "bad"), /case ID/)
+    const work = path.join(f.root, "runs", meta.id, "work")
+    fs.writeFileSync(path.join(work, "PROGRESS.md"), "No activity label in this older round.")
+    save(path.join(work, "trial.json"), { version: 1, commit: meta.commit, patch: "a".repeat(64), untracked: false,
+        probeHash: "b".repeat(64), case: "rear", points: { correct: { pass: true }, early: { pass: false } } })
+    recordIncident(f.root, meta, { ...event, turn: "fifth", outcome: "Codex announced a retry" })
+    recordIncident(f.root, meta, { ...event, turn: "fifth", outcome: "Codex completed the same turn" })
+    recordIncident(f.root, meta, { ...event, turn: "sixth" })
+    const receiptCase = incidentLog(f.root).split("## Last saved check in trial.json")[1].split("\n## ")[0]
+    assert.match(receiptCase, /2 occurrences/)
+    assert.match(receiptCase, /modified checkout of .* passed 1\/2 checkpoints/)
+    assert.match(receiptCase, /Codex completed the same turn/)
+    assert.deepEqual(reportFiles(f.root), [])
+    const note = path.join(work, "..", "EVIDENCE-NOTE.md")
+    fs.writeFileSync(note, "Independent assessment brief.")
+    const index = writeIncompleteLog(f.root)
+    assert.equal(index.match(/^## /gm).length, 1)
+    assert.match(index, /trial\.json.+1\/2 passing checkpoints on a changed checkout/)
+    assert.match(index, /EVIDENCE-NOTE\.md/)
+    assert.equal(writeIncompleteLog(f.root), index)
+    const nextCommit = f.commit("separate question")
+    await assert.rejects(runOne({ root: f.root, config: f.project, deadline: Date.now() + 60000,
+        stopped: () => undefined, record: () => {}, review: o => {
+            assert.equal(o.previousThread, undefined)
+            assert.notEqual(o.work, work)
+            assert.match(o.objective, new RegExp(nextCommit))
+            assert.match(read(path.join(o.work, "BRIEF.md")), /INCOMPLETE\.md.+Choose an independent question/)
+            throw new Error("observed fresh round")
+        } }), /observed fresh round/)
+    fs.writeFileSync(path.join(work, "..", "ASSESSMENT.md"), "Assessment returned.")
+    assert.match(writeIncompleteLog(f.root), /Recorded assessment/)
+    const published = "<!-- codex-review " + JSON.stringify({ id: meta.id, verdict: "no-new" }) + " -->\n"
+    fs.writeFileSync(path.join(f.root, "reports", "finished", meta.id + ".md"), published)
+    const closed = writeIncompleteLog(f.root)
+    assert.match(closed, /No outstanding handoffs/)
+    assert.match(closed, /Rounds that later published/)
+    assert.ok(!closed.includes("trial.json"))
+    assert.equal(read(note), "Independent assessment brief.")
+})
+
+test("incident feedback sends one opted-in terminal cybersecurity case and preserves the original stop", async t => {
+    const f = recoveryFixture(t), sends = []
+    f.project.projectContext = "A local language implementation."
+    async function stop(turn, label, code, upload = async p => { sends.push(p); return { threadId: p.threadId } }) {
+        const error = Object.assign(new Error("provider decision"), { retryable: false, safetyCode: code, turn })
+        await assert.rejects(f.step(o => {
+            o.checkpoint({ threadId: "reviewer", turnId: turn, model: "fixture" })
+            fs.writeFileSync(path.join(o.work, "PROGRESS.md"), label ? "Current check: " + label + "\nprivate notes below" : "private notes")
+            if (code) o.inspectSafety(error, "Codex announced a retry")
+            assert.ok(sends.every(p => !p.reason.includes("turn " + turn + ".")))
+            throw error
+        }, undefined, undefined, upload), e => e === error && e.retryable === false)
+        return error
+    }
+    await stop("opt-out", "Last Array element", "cyber_policy")
+    assert.equal(sends.length, 0)
+    f.project.autoSubmitFeedback = true
+    await stop("one", "Last Array element", "cyber_policy")
+    await stop("two", "LAST  Array element", "cyber_policy")
+    await stop("unknown", "", "cyber_policy")
+    await stop("other-policy", "Different decision", "bio_policy")
+    await stop("ordinary", "Different failure")
+    assert.equal(sends.length, 1)
+    const [params] = sends, id = /Local feedback case ([a-f0-9]{12})/.exec(params.reason)[1]
+    assert.deepEqual(params, { classification: "bug", reason: params.reason, threadId: "reviewer", includeLogs: false, extraLogFiles: [] })
+    for (const expected of [f.project.projectContext, f.first, "Last Array element", "turn one.", "Stopped."]) assert.ok(params.reason.includes(expected))
+    assert.ok(!params.reason.includes("private notes") && !params.reason.includes(f.root))
+    assert.match(incidentLog(f.root), /Case context needs review/)
+    assert.match(previewIncident(f.root, id), /turn two\./)
+    assert.match(await submitIncident(f.root, id, assert.fail), /Already sent/)
+    const failure = await stop("lost", "Different query", "cyber_policy", async () => { throw new Error("reply lost") })
+    assert.equal(failure.feedbackError, "reply lost")
+    assert.equal(readJson(path.join(f.root, "runs", f.cursor().run, "run.json")).feedbackError, "reply lost")
+    assert.match(incidentLog(f.root), /Upload awaiting confirmation/)
+    assert.deepEqual(reportFiles(f.root), [])
+})
+
+test("incident delivery survives competing senders, a missing acknowledgment, and failure before upload", async t => {
+    const root = fixture(t), meta = { id: "run", commit: "a".repeat(40), threadId: "thread" }
+    function report(activity) {
+        return recordIncident(root, meta, { project: "Test", code: "cyber_policy", historical: true, activity, turn: activity,
+            at: "2026-12-01T10:00:00.000Z", message: "provider decision", outcome: "Stopped" }).caseKey
+    }
+    const first = report("Array result"), next = report("Array cursor"), lost = report("Array length")
+    let release
+    const sending = submitIncident(root, first, p => {
+        assert.equal(p.reason, previewIncident(root, first))
+        return new Promise(resolve => { release = resolve })
+    })
+    assert.match(await submitIncident(root, first, assert.fail), /awaits confirmation/)
+    release({ threadId: "thread" })
+    assert.match(await sending, /acknowledged/)
+    assert.match(await submitIncident(root, first, assert.fail), /Already sent/)
+    assert.throws(() => previewIncident(root, "bad id"), /case ID/)
+    await assert.rejects(submitIncident(root, next, () => { throw Object.assign(new Error("could not initialize"), { beforeUpload: true }) }), /initialize/)
+    assert.match(await submitIncident(root, next, p => ({ threadId: p.threadId })), /acknowledged/)
+    await assert.rejects(submitIncident(root, lost, () => ({ threadId: "another thread" })), /did not acknowledge/)
+    assert.match(await submitIncident(root, lost, assert.fail), /awaits confirmation/)
+    assert.equal(incidentLog(root).match(/Codex acknowledged /g).length, 2)
+})
+
+test("incident grouping recognizes a previously reported check and holds conflicting descriptions for review", t => {
+    const root = fixture(t), meta = { id: "run", commit: "a".repeat(40), threadId: "thread" }
+    const work = path.join(root, "runs", meta.id, "work")
+    fs.mkdirSync(work, { recursive: true })
+    save(path.join(work, "check.json"), { version: 1, commit: meta.commit, untracked: false, probeHash: "b".repeat(64),
+        case: "rear", points: { visible: { pass: true }, early: { pass: false } } })
+    function record(turn, activity) {
+        return recordIncident(root, meta, { turn, activity, project: "Test", code: "cyber_policy", message: "provider decision", outcome: "Stopped" })
+    }
+    const named = record("one", "Read the last element")
+    markIncidentSent(root, named.caseKey)
+    const repeated = record("two")
+    assert.equal(repeated.caseKey, named.caseKey)
+    assert.equal(repeated.activity, named.activity)
+    assert.match(previewIncident(root, named.caseKey), /1 of 2 checkpoints/)
+    const conflicting = record("three", "Read the cursor")
+    assert.notEqual(conflicting.caseKey, named.caseKey)
+    assert.equal(conflicting.grouped, false)
+    assert.equal(record("four", conflicting.activity).grouped, false)
+    assert.equal(record("five").grouped, false)
+})
+
 test("a lost start reply adopts only turns after this round's saved boundary", async () => {
     for (const [id, status, expectStart] of [["prior-round", "completed", true], ["this-round", "completed", false], ["this-round", "inProgress", false]]) {
         const r = fakeReviewer({ previousThread: "same-thread", recovering: true, turnBase: "prior-round",
@@ -965,7 +1159,7 @@ readline.createInterface({input:process.stdin}).on("line", line => {
 
 function commandFixture(t) {
     const f = recoveryFixture(t), root = f.root, script = path.join(root, "audit.mjs")
-    for (const name of ["audit.mjs", "reports.mjs", "evidence.mjs"]) fs.copyFileSync(fileURLToPath(new URL(name, import.meta.url)), path.join(root, name))
+    for (const name of ["audit.mjs", "reports.mjs", "evidence.mjs", "incidents.mjs"]) fs.copyFileSync(fileURLToPath(new URL(name, import.meta.url)), path.join(root, name))
     save(path.join(root, "settings.json"), { ...config, repo: path.join(root, "upstream"), codex: process.execPath,
         supervisor: "offline-test", effort: "ultra", roundMinutes: 5, lenses: ["one"] })
     save(path.join(root, "template.json"), exampleResult())
@@ -1011,6 +1205,12 @@ function commandFixture(t) {
 
 test("public commands recover a saved round, deliver alerts and honor graceful stop or immediate abort", { timeout: 35000 }, async t => {
     const f = commandFixture(t), { root, command, ok, waitStatus } = f
+    fs.appendFileSync(path.join(root, "queue"), `
+        const reason = require("node:fs").existsSync("force-error")
+            ? "start a local daemon or specify a server with --remote"
+            : "thread/resume failed: thread offline-test already has an active writer (code -32600)"
+        console.error("Warning: message was queued, but could not resume thread offline-test: " + reason)
+    `)
     f.reviewer(`
         const state = path.join(root, 'outage'), journal = path.join(o.work, 'PROGRESS.md')
         if (fs.existsSync(path.join(root, 'force-error'))) throw new Error('authentication failure from offline fixture')
@@ -1053,6 +1253,7 @@ test("public commands recover a saved round, deliver alerts and honor graceful s
         const alert = readJson(path.join(root, "state", "last-alert.json"))
         assert.notEqual(alert.run, old.run)
         assert.equal(alert.phase, "failed")
+        assert.match(alert.delivery, /wake warning.*start a local daemon/s)
         const messages = read(path.join(root, "mock-messages.jsonl")).trim().split("\n")
         assert.equal(messages.length, 2)
         assert.ok(messages[0].includes(firstClean))
@@ -1080,6 +1281,7 @@ test("public commands recover a saved round, deliver alerts and honor graceful s
         assert.equal(settled.mode, "once")
         assert.equal(settled.until, one.until)
         assert.equal(reportFiles(root).length, 2)
+        assert.match(readJson(path.join(root, "state", "notification.json")).receipt, /client that has the thread open/)
 
         // The report was handed off just before the laptop lost power.
         save(controller, { ...settled, phase: "published", ended: null, reason: null })
@@ -1112,6 +1314,7 @@ test("public commands recover a saved round, deliver alerts and honor graceful s
         assert.equal(reportFiles(root).length, 3)
         assert.deepEqual(publishedReport(root, finalRun).keys, ["important-in-final-round"])
         assert.equal(readJson(path.join(root, "runs", finalRun, "run.json")).handoffComplete, true)
+        assert.equal(read(path.join(root, "mock-messages.jsonl")).trim().split("\n").length, 3)
 
         // A subsequent explicit resume can advance to the next round.
         fs.writeFileSync(path.join(root, "offline"), "yes")
@@ -1162,7 +1365,7 @@ test("a graceful restart loads edited files after publication and a fractional s
         assert.match(ok("status"), /Restart requested after the current round/)
         // Edits after the restart command must reach the replacement.
         install("updated")
-        save(profile, { ...readJson(profile), effort: "medium" })
+        save(profile, { ...readJson(profile), effort: "medium", supervisor: "new-supervisor" })
         fs.writeFileSync(path.join(root, "REVIEW.md"), "Review the revised contract.")
         const secondCommit = commit("updated target")
         assert.equal(reportFiles(root).length, 0)
@@ -1185,6 +1388,11 @@ test("a graceful restart loads edited files after publication and a fractional s
         assert.equal(last.effort, "high")
         assert.equal(readJson(controllerFile).graceful, false)
         assert.equal(reportFiles(root).length, 2)
+        const recipients = read(path.join(root, "mock-messages.jsonl")).trim().split("\n").map(line => {
+            const args = JSON.parse(line)
+            return args[args.indexOf("--thread") + 1]
+        })
+        assert.deepEqual(recipients, ["offline-test", "new-supervisor"])
         ok("stop", "--after-hours", ".000005")
         await waitStatus("Running", s => s.includes("Will stop before starting another round"))
         assert.equal(reportFiles(root).length, 2)

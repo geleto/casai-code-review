@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process"
 import { createInterface } from "node:readline"
 import { appendFileSync } from "node:fs"
+import { safetyCode } from "./incidents.mjs"
 
 const delay = ms => new Promise(done => setTimeout(done, ms))
 
@@ -12,15 +13,15 @@ function connectionError(message) {
 function reviewerError(detail, prefix = "") {
     const message = detail?.message || "Reviewer turn failed"
     const description = [message, detail?.additionalDetails ?? detail?.data?.additionalDetails].filter(Boolean).join(" ")
-    const info = detail?.codexErrorInfo ?? detail?.data?.codexErrorInfo
+    const info = detail?.codexErrorInfo ?? detail?.codex_error_info ?? detail?.data?.codexErrorInfo ?? detail?.data?.codex_error_info
     const [kind, data] = typeof info === "object" && info ? Object.entries(info)[0] ?? [] : [info]
     const statusText = /\b(?:HTTP(?:\/\d(?:\.\d)?)?(?: status)?|status(?: code)?)\s*[:=]?\s*(\d{3})\b|\b(401|403|429) (?:Unauthorized|Forbidden|Too Many Requests)/i.exec(description)
     const status = data?.httpStatusCode ?? Number(statusText?.[1] ?? statusText?.[2])
     const error = new Error(prefix + message)
+    const policy = safetyCode(kind, message)
+    if (policy) return Object.assign(error, { retryable: false, safetyCode: policy })
     if ((status >= 400 && status < 500 && status !== 408) ||
-        ["unauthorized", "badRequest", "usageLimitExceeded", "rateLimitExceeded", "sessionBudgetExceeded", "contextWindowExceeded",
-            "cyberPolicy", "bioPolicy", "misalignmentPolicyViolation"].includes(kind) ||
-        /^This content was flagged for possible cybersecurity risk\b/i.test(message) ||
+        ["unauthorized", "badRequest", "usageLimitExceeded", "rateLimitExceeded", "sessionBudgetExceeded", "contextWindowExceeded"].includes(kind) ||
         /quota exceeded|usage limit|rate limit exceeded|invalid[_ ]grant|token (?:has been )?revoked/i.test(description))
         return Object.assign(error, { retryable: false })
     if (status === 408 || (status >= 500 && status < 600) ||
@@ -121,12 +122,19 @@ export function rpcClient(binary, cwd, log, stopped) {
 
 // The client owns only this one reviewer. It never resumes the supervisor.
 export async function reviewRound({ binary, effort, work, log, objective, stopped, checkpoint, hasResult,
-    previousThread, savedTurn, turnBase, previousFailure, recovering = false, finishOnly = false, recoveryNote, open = rpcClient }) {
+    previousThread, savedTurn, turnBase, previousFailure, recovering = false, finishOnly = false, recoveryNote,
+    nativeSafetyCheck, inspectSafety, open = rpcClient }) {
     if (stopped()) throw new Error(stopped())
     const rpc = open(binary, work, log, stopped)
     let threadId, turnId, failure, goal, lastTurn, armed = false, finishedAt = 0, completed = finishOnly
     let nextCheck = Date.now() + 60000, nativeRetry, attachingTurn, observed = 0, attaching = true
+    let pendingInspection, watchedSafety
+    const persistedWarning = nativeSafetyCheck && Object.assign(new Error(nativeSafetyCheck.message),
+        { retryable: false, safetyCode: nativeSafetyCheck.code, turn: nativeSafetyCheck.turn })
+    const monitorSavedTurn = recovering && persistedWarning && persistedWarning.turn === savedTurn && previousFailure !== persistedWarning.message
     function rememberFailure(error) {
+        if (watchedSafety && !error.safetyCode && error.retryable !== false && !stopped()) error = watchedSafety
+        if (failure?.safetyCode) return
         if (!failure || error.retryable === false || (failure.retryable === undefined && error.retryable === true))
             failure = error
     }
@@ -139,7 +147,13 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
             finishedAt = Date.now()
             if (status !== "completed") rememberFailure(turn.error ? reviewerError(turn.error) :
                 (status === "failed" && nativeRetry?.error) || new Error(status))
+            else finishWatching()
         }
+    }
+    function finishWatching() {
+        if (failure || pendingInspection || !watchedSafety || turnId !== watchedSafety.turn || lastTurn !== "completed") return
+        inspectSafety?.(watchedSafety, "Codex completed the same turn")
+        watchedSafety = undefined
     }
     function onEvent(method, p) {
         if (!p) return
@@ -156,6 +170,20 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
         if (method === "error") {
             if (turnId && p.turnId && p.turnId !== turnId) return
             const error = reviewerError(p.error)
+            if (error.safetyCode) {
+                error.turn = p.turnId ?? turnId
+                if (error.safetyCode === "cyber_policy" && p.willRetry === true && armed && !failure && !nativeSafetyCheck &&
+                    inspectSafety && turnId && p.turnId === turnId) {
+                    nativeSafetyCheck = { turn: turnId, code: error.safetyCode, message: error.message }
+                    try {
+                        checkpoint({ nativeSafetyCheck, reason: null })
+                        inspectSafety(error, "Codex announced a retry")
+                        pendingInspection = watchedSafety = error
+                        nativeRetry = { error, at: Date.now() }
+                    } catch { rememberFailure(error) }
+                } else rememberFailure(error)
+                return
+            }
             if (!p.willRetry || error.retryable === false) rememberFailure(error)
             else if (error.retryable && !nativeRetry) nativeRetry = { error, at: Date.now() }
             return
@@ -198,6 +226,7 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
                 started = await rpc.request("thread/resume", { ...common, threadId: previousThread, excludeTurns: true,
                     initialTurnsPage: { limit: 1, sortDirection: "desc", itemsView: "notLoaded" } })
             } catch (e) {
+                if (monitorSavedTurn) throw e.safetyCode ? e : persistedWarning
                 const detail = e.message.replace(/^thread\/resume:\s*/, "")
                 if (e.retryable !== undefined || !/\bno (?:rollout|session|thread) found\b|\b(?:thread|session|rollout)(?: (?:with )?id)?(?: [\w-]+)? (?:not found|does not exist)\b/i.test(detail)) throw e
                 if (finishOnly) { checkpoint({ goalPending: false }); return { threadId: previousThread } }
@@ -232,6 +261,14 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
             if (attachingTurn?.id === latest.id) latest = attachingTurn
         }
         attaching = false
+        if (monitorSavedTurn) {
+            if (latest?.id === savedTurn && latest.status === "failed" && latest.error) {
+                const final = reviewerError(latest.error)
+                if (final.retryable === false) throw final
+            }
+            if (latest?.id !== savedTurn || !["completed", "inProgress"].includes(latest.status)) throw persistedWarning
+            watchedSafety = persistedWarning
+        }
         if (ownsLatest && latest.status === "failed" && latest.error) {
             // A terminal decision may have arrived offline. Surface it before
             // issuing more work unless the operator already saw this turn's stop.
@@ -243,16 +280,21 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
         }
         if (ownsLatest && latest.status === "completed") {
             try { completed = hasResult(true) } catch { /* A rejected draft needs a turn to repair it. */ }
-            if (completed) return await finishGoal()
+            if (completed) {
+                if (watchedSafety) inspectSafety?.(watchedSafety, "Codex completed the same turn")
+                return await finishGoal()
+            }
+            if (monitorSavedTurn) throw persistedWarning
         }
         if ((attachingTurn || started.thread.status?.type === "active") && latest?.status === "inProgress") {
             if (!ownsLatest) throw new Error("Unexpected active turn on the saved reviewer thread")
             observe(latest, latest.status)
         } else {
+            if (monitorSavedTurn) throw persistedWarning
             // The private thread can span rounds. Save its boundary *before*
             // sending input, so a lost reply can be reconciled without replay.
             turnBase = latest?.id ?? null
-            checkpoint({ turnBase, turnId: null })
+            checkpoint({ turnBase, turnId: null, reason: null })
             const input = recoveryNote ? objective + "\n\n" + recoveryNote : objective
             const turn = await rpc.request("turn/start", { threadId, cwd: work, effort, input: [{ type: "text", text: input }] })
             if (!observed) observe(turn.turn, turn.turn.status ?? "inProgress")
@@ -264,11 +306,24 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
             return await finishGoal()
         }
         armed = true
-        const set = await rpc.request("thread/goal/set", { threadId, objective, origin: "user", status: "active" })
-        goal ??= set.goal.status
+        // A provider-native retry already owns its turn and goal, including after a reconnect.
+        const currentGoal = monitorSavedTurn ? await rpc.request("thread/goal/get", { threadId }) :
+            await rpc.request("thread/goal/set", { threadId, objective, origin: "user", status: "active" })
+        goal ??= currentGoal.goal?.status
         for (;;) {
             if (stopped()) throw new Error(stopped())
             if (failure) throw failure
+            if (pendingInspection) {
+                // Read the provider's turn state before following its retry. Never send input from this branch.
+                const notice = pendingInspection
+                const page = await rpc.request("thread/turns/list", { threadId, limit: 1, sortDirection: "desc", itemsView: "notLoaded" }, 5000)
+                const same = page?.data?.[0]
+                if (!same || same.id !== notice.turn || !["inProgress", "completed"].includes(same.status)) throw notice
+                pendingInspection = undefined
+                if (same.status === "completed" && !lastTurn) observe(same, same.status)
+                if (failure) throw failure
+                finishWatching()
+            }
             if (["usageLimited", "budgetLimited", "blocked", "paused"].includes(goal))
                 throw Object.assign(new Error("Reviewer goal " + goal), { retryable: false })
             if (lastTurn === "completed" && hasResult(goal !== "complete")) {

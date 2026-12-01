@@ -26,6 +26,8 @@ The default effort is `ultra`. Use `--effort` with a level your model supports. 
 ## Check progress and use the results
 
 - `status` shows the current round, any stop reason and which reports are ready. Open that round’s `work/PROGRESS.md` for its latest check.
+- `node audit.mjs incidents` lists safety stops and their feedback status. Set `autoSubmitFeedback` in `settings.json` to send one report to OpenAI per distinct cybersecurity stop. [Feedback controls](START-HERE.md#errors-and-recovery)
+- Give an independent reviewer `INCOMPLETE.md` to assess the evidence a stopped round already saved. Refresh the list with `node audit.mjs incomplete`.
 - Open a completed report in `reports/`. For a bug, run its replay command. For a simplification, inspect the tested patch and results.
 - To delegate, ask a Codex chat to read `<review-folder>/START-HERE.md`, verify the pending reports and fix confirmed issues.
 - Record decisions in `FINDINGS.md`, then use `finish` to archive the report in `reports/finished/`. [Report handling](START-HERE.md#handling-a-completed-report)

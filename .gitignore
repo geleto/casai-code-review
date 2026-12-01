@@ -10,6 +10,7 @@
 !/audit.mjs
 !/audit.test.mjs
 !/evidence.mjs
+!/incidents.mjs
 !/reports.mjs
 !/reviewer.mjs
 !/templates/

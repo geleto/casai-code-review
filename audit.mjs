@@ -9,7 +9,8 @@ import { parseArgs } from "node:util"
 import { digest, git, maybe, read, readJson, save } from "./evidence.mjs"
 import { archive, checkSource, classifyFindings, dependencies, freeze, inventory, ledger, publish, publishedReport, recordReopenings,
     reportFiles, updateStrategy, validate } from "./reports.mjs"
-import { reviewRound } from "./reviewer.mjs"
+import * as codex from "./reviewer.mjs"
+import { incidentLog, markIncidentSent, previewIncident, recordIncident, submitIncident, writeIncompleteLog } from "./incidents.mjs"
 
 const script = fileURLToPath(import.meta.url), home = path.dirname(script)
 // Older controllers also read stop.json as an immediate interruption.
@@ -91,6 +92,7 @@ async function status() {
     console.log(stateLabel(running, info), "| Next new round uses local HEAD", head)
     if (info) {
         console.log("Last checkpoint", info.phase, "|", info.updated ?? info.ended ?? info.started, "|", info.restartError ?? info.reason ?? info.lastError ?? "")
+        if (info.feedbackError) console.log("Feedback delivery", info.feedbackError)
         const window = timeWindow(info), request = roundRequest(info)
         if (running || !info.ended) {
             console.log(window.graceful ? "Graceful stop scheduled for" : "Hard deadline", window.until)
@@ -109,6 +111,8 @@ async function status() {
     if (alert) console.log("Last supervisor alert", alert.at, "|", alert.reason, "|", alert.delivery)
     const notice = maybeJson(path.join(state, "notification.json"))
     if (notice && fs.existsSync(notice.file)) console.log("Inbox notification", notice.at, "|", notice.receipt)
+    if (fs.existsSync(path.join(home, "INCIDENTS.md"))) console.log("Safety incident log", path.join(home, "INCIDENTS.md"))
+    if (fs.existsSync(path.join(home, "INCOMPLETE.md"))) console.log("Interrupted review handoffs", path.join(home, "INCOMPLETE.md"))
     console.log(inbox.length, "pending reports |", finished.length, "finished reports")
     for (const file of inbox) console.log(file)
 }
@@ -120,22 +124,27 @@ export function stateLabel(running, info) {
     if (info && info.phase !== "stopped") return "Interrupted — controller is no longer running"
     return "Stopped"
 }
+const queuedReceipt = "Message queued. Supervisor wake is unconfirmed."
+const openThreadReceipt = "Message queued for the Codex client that has the thread open."
 function queue(config, message) {
     if (!config.supervisor) return "No supervisor thread configured. The report and status are available locally."
     const r = spawnSync(config.codex, ["queue", "--thread", config.supervisor, "--message", message, "--resume"],
         { cwd: home, windowsHide: true, encoding: "utf8", timeout: 12000 })
     const detail = [r.error?.message, r.stdout, r.stderr].filter(Boolean).join(" ").trim().slice(0, 1000)
     if (r.error || r.status !== 0) return "Delivery failed. The local record is available. " + detail
+    // The existing writer consumes the queue when a second client cannot resume the thread.
+    if (/^Warning: message was queued, but could not resume thread \S+: thread\/resume failed: thread \S+ already has an active writer(?: \(code -?\d+\))?$/i.test(r.stderr?.trim()))
+        return openThreadReceipt
     if (/warn|failed|could not|unable|not running/i.test(detail)) return "Message queued with a wake warning. " + detail
-    return "Message queued. Supervisor wake is unconfirmed."
+    return queuedReceipt
 }
 function notifyInbox(config, file) {
     const f = path.join(state, "notification.json"), prior = maybeJson(f)
-    if (prior?.receipt === "Message queued. Supervisor wake is unconfirmed." && fs.existsSync(prior.file))
+    if (prior?.supervisor === config.supervisor && [queuedReceipt, openThreadReceipt].includes(prior?.receipt) && fs.existsSync(prior.file))
         return "A pending notification already directs the supervisor to drain the inbox."
     const receipt = queue(config, "A finished " + config.name + " audit is ready at " + file + ". Read " + path.join(home, "START-HERE.md") +
         ". Drain the inbox, verify current code, fix clear issues, and record dispositions in FINDINGS.md.")
-    save(f, { at: iso(), file, receipt })
+    save(f, { at: iso(), file, supervisor: config.supervisor, receipt })
     return receipt
 }
 export function terminalAlert(root, config, info, send = queue, restarting = false) {
@@ -145,6 +154,11 @@ export function terminalAlert(root, config, info, send = queue, restarting = fal
     const message = config.name + " reviewer stopped. " + info.reason + ". " +
         (info.run ? "Run " + path.join(root, "runs", info.run) + ". " : "") +
         "Tell the user why it stopped and check " + path.join(root, "reports") + " for completed reports. " +
+        (info.incidentError ? "Saving the incident log failed. " + info.incidentError + ". " :
+            info.safetyCode ? "Feedback details are in " + path.join(root, "INCIDENTS.md") + ". " : "") +
+        (info.feedbackError ? "Feedback delivery needs attention. " + info.feedbackError + ". " : "") +
+        (info.handoffError ? "Saving the evidence handoff failed. " + info.handoffError + ". " :
+            info.safetyCode ? "Saved observations for independent review are indexed in " + path.join(root, "INCOMPLETE.md") + ". " : "") +
         (restarting ? "The owner requested a restart with the updated instructions." : "Wait for the owner's restart instruction.")
     try { alert.delivery = send(config, message) } catch (e) { alert.delivery = "Delivery failed. " + e.message }
     save(file, alert)
@@ -162,8 +176,12 @@ function makeBrief(home, run, meta, deps, number, config) {
         "Private source " + source, "Writable work " + work, "Audit folder " + home,
         "Committed history for optional read-only git show/diff by explicit SHA: " + config.repo, deps, "",
         "First fresh lens: " + config.lenses[number % config.lenses.length], "",
+        ...(fs.existsSync(path.join(home, "INCOMPLETE.md")) ? ["The owner handles the interrupted observations listed in " +
+            path.join(home, "INCOMPLETE.md") + ". Choose an independent question for this round, including when an older report's next experiment overlaps a handoff.", ""] : []),
         "Plan a focused pass in roughly " + config.roundMinutes + " minutes. See run.json above work for the time window. A graceful stop lets this round finish its report.",
         "Keep PROGRESS.md current after each decisive probe and before a long experiment. Include phase, exact commands/seeds, evidence files, observed results and the next unresolved check.", "",
+        "Before starting each experiment, update a single 'Current check:' line in PROGRESS.md. Name the operation and observable in plain language. Keep that description when resuming the same experiment." +
+            (config.autoSubmitFeedback === true ? " This line may accompany feedback to OpenAI. Keep it shareable and omit local paths and private data." : ""), "",
         "Review every pending report in reports/, then consult the finished report index, dispositions, and FINDINGS.md. Use other run receipts to avoid repeating a retired mechanism, a seed range, or a question. Change the probe if this lens is exhausted.",
         "", "## Published reports, oldest first within each queue", "", ...list, "",
         "## Recent attempts, including incomplete work", "", ...history.map(h => "- " + h.id + " | " + h.commit + " | " + h.phase +
@@ -194,7 +212,22 @@ function inspectRound(root, work, meta, config) {
     return { result, classification: classifyFindings(root, result, meta, config) }
 }
 
-export async function runOne({ root, config, previous, onceRun, deadline, graceful = false, stopped, stopAfterRound, record, review = reviewRound, notify = notifyInbox }) {
+async function uploadFeedback(binary, root, params) {
+    let rpc, dispatched = false
+    try {
+        rpc = codex.rpcClient(binary, root, os.devNull)
+        await rpc.request("initialize", { clientInfo: { name: "cascada_code_review", title: "Cascada Code Review", version: "1" }, capabilities: {} }, 10000)
+        rpc.notify("initialized")
+        dispatched = true
+        return await rpc.request("feedback/upload", params, 25000)
+    } catch (e) {
+        if (!dispatched) e.beforeUpload = true
+        throw e
+    } finally { await rpc?.close() }
+}
+
+export async function runOne({ root, config, previous, onceRun, deadline, graceful = false, stopped, stopAfterRound, record,
+    review = codex.reviewRound, notify = notifyInbox, upload = params => uploadFeedback(config.codex, root, params) }) {
     const next = nextRound(root, previous, onceRun)
     if (next.finished) return next.finished
     if (next.concluded) return { verdict: "no-new", roundInChat: 1 }
@@ -216,6 +249,8 @@ export async function runOne({ root, config, previous, onceRun, deadline, gracef
         record({ run: id, phase: meta.phase, commit: meta.commit, roundInChat: meta.roundInChat, lastError: null, retryAt: null })
     }
     const checkStop = () => { const reason = stopped(); if (reason) throw new Error(reason) }
+    const inspectSafety = (error, outcome) => recordIncident(root, meta, { project: config.name, code: error.safetyCode,
+        message: error.message, turn: error.turn, outcome })
     fs.mkdirSync(work, { recursive: true })
     checkpoint({})
     try {
@@ -262,6 +297,7 @@ export async function runOne({ root, config, previous, onceRun, deadline, gracef
                 checkStop()
                 await review({ binary: config.codex, effort: meta.effort, work, log: path.join(run, "codex.log"), objective, stopped,
                     previousThread: meta.threadId ?? meta.carryThread, savedTurn: meta.turnId, turnBase: meta.turnBase, previousFailure: prior?.reason, recovering: Boolean(prior && meta.threadId),
+                    nativeSafetyCheck: meta.nativeSafetyCheck, inspectSafety,
                     finishOnly: Boolean(meta.accepted), recoveryNote, checkpoint, hasResult: accept })
             }
             checkStop()
@@ -289,9 +325,25 @@ export async function runOne({ root, config, previous, onceRun, deadline, gracef
         const receipt = meta.receipt ?? (isFirstClean ? "Included in the first-round stop alert"
             : path.dirname(report.file) === path.join(root, "reports", "finished") ? "Already archived" : notify(config, report.file))
         checkpoint({ phase: "published", receipt, handoffComplete: true, reason: null, ended: iso() })
+        if (meta.safetyCode || meta.nativeSafetyCheck || fs.existsSync(path.join(run, "EVIDENCE-NOTE.md"))) {
+            try { writeIncompleteLog(root) } catch (error) { console.warn("Could not refresh INCOMPLETE.md:", error.message) }
+        }
         return { verdict: report.verdict, roundInChat: meta.roundInChat ?? 1 }
     } catch (e) {
-        checkpoint({ phase: "incomplete", reason: e.message, updated: iso() })
+        if (e.safetyCode) {
+            let incident
+            try { incident = inspectSafety(e, "Stopped") }
+            catch (logError) { e.incidentError = logError.message }
+            if (config.autoSubmitFeedback === true && e.safetyCode === "cyber_policy" && incident?.grouped) {
+                try { await submitIncident(root, incident.caseKey, upload) }
+                catch (uploadError) { e.feedbackError = uploadError.message }
+            }
+        }
+        if (e.safetyCode) {
+            try { writeIncompleteLog(root) } catch (error) { e.handoffError = error.message }
+        }
+        checkpoint({ phase: "incomplete", reason: e.message, safetyCode: e.safetyCode ?? meta.safetyCode, incidentError: e.incidentError,
+            feedbackError: e.feedbackError, handoffError: e.handoffError, updated: iso() })
         throw e
     }
 }
@@ -376,7 +428,7 @@ async function run(action, requested, options, replacing, ticket) {
         const stopped = () => stopReason(requested, hardDeadline(timeWindow(meta)), maybeJson(abortFile)?.at)
         record({ phase: "running" })
         process.send?.({ ok: true, ...window, effort: config.effort })
-        let phase, reason
+        let phase, reason, failure
         try {
             reason = await campaign(mode, stopped, () => {
                 const { until, graceful } = timeWindow(meta)
@@ -388,8 +440,9 @@ async function run(action, requested, options, replacing, ticket) {
                 while (Date.now() < retryAt && !stopped()) await delay(Math.min(500, retryAt - Date.now()))
             })
             phase = reason === firstClean ? "converged" : "stopped"
-        } catch (e) { phase = "failed"; reason = e.message }
-        record({ ...timeWindow(meta), phase, reason, retryAt: null, ended: iso() })
+        } catch (e) { phase = "failed"; reason = e.message; failure = e }
+        record({ ...timeWindow(meta), phase, reason, safetyCode: failure?.safetyCode, incidentError: failure?.incidentError,
+            feedbackError: failure?.feedbackError, handoffError: failure?.handoffError, retryAt: null, ended: iso() })
         const finalRequest = roundRequest(meta)
         const nextTicket = completedBoundary(reason, finalRequest) && restartTicket(finalRequest)
         if (nextTicket && Date.now() < Date.parse(timeWindow(meta).until)) reload = [campaignId, nextTicket]
@@ -472,6 +525,15 @@ export async function main(args) {
         return
     }
     if (action === "status") return status()
+    if (action === "incomplete") { console.log(writeIncompleteLog(home).trimEnd()); return }
+    if (action === "incidents") {
+        if (!rest.length) console.log(incidentLog(home).trimEnd())
+        else if (rest.length === 2 && rest[0] === "sent") console.log(markIncidentSent(home, rest[1]))
+        else if (rest.length === 2 && rest[0] === "preview") console.log(previewIncident(home, rest[1]))
+        else if (rest.length === 2 && rest[0] === "send") console.log(await submitIncident(home, rest[1], p => uploadFeedback(settings().codex, home, p)))
+        else throw new Error("Use incidents or incidents preview|send|sent CASE-ID.")
+        return
+    }
     if (action === "check") {
         const work = rest.length ? path.resolve(home, "runs", rest[0], "work") : process.cwd(), run = path.dirname(work)
         if (path.basename(work) !== "work" || path.relative(path.join(home, "runs"), path.dirname(run))) throw new Error("Run check in the round’s work folder or supply its run ID")
@@ -538,7 +600,7 @@ export async function main(args) {
     if (action === "_run" && process.send && ["start", "once", "resume"].includes(rest[0]))
         return run(rest[0], Number(rest[1]), JSON.parse(rest[2]), rest[3], rest[4])
     if (action === "_handoff" && process.send) return legacyHandoff(rest[0], JSON.parse(rest[1]))
-    throw new Error("Commands: init CHECKOUT | status | findings | check RUN-ID | start [--new] | resume | once | restart | stop [--after-hours N] | abort | finish REPORT.md DISPOSITION. Launch options: --effort LEVEL and --hours N | --until ISO | --stop-after-hours N.")
+    throw new Error("Commands: init CHECKOUT | status | findings | incidents | incomplete | check RUN-ID | start [--new] | resume | once | restart | stop [--after-hours N] | abort | finish REPORT.md DISPOSITION. Launch options: --effort LEVEL and --hours N | --until ISO | --stop-after-hours N.")
 }
 if (process.argv[1] && !path.relative(path.resolve(process.argv[1]), script)) main(process.argv.slice(2)).catch(e => {
     const message = e.code === "EADDRINUSE" ? "A review controller is already running." : e.message

@@ -20,6 +20,11 @@ Run these commands from the review folder. After a reboot, use `resume` to conti
 | --- | --- |
 | Show status | `node audit.mjs status` |
 | List cross-agent findings and fixes | `node audit.mjs findings` |
+| Read safety incidents grouped for feedback | `node audit.mjs incidents` |
+| List saved observations from interrupted rounds | `node audit.mjs incomplete` |
+| Preview the feedback text for a case | `node audit.mjs incidents preview CASE-ID` |
+| Submit one case to OpenAI through Codex | `node audit.mjs incidents send CASE-ID` |
+| Record feedback you sent separately | `node audit.mjs incidents sent CASE-ID` |
 | Start or continue under the saved deadline | `node audit.mjs start` |
 | Resume in the saved single-round or repeating mode | `node audit.mjs resume` |
 | Continue saved work with a new window | `node audit.mjs start --hours 4` |
@@ -43,7 +48,13 @@ A reviewer already running when you install these controls can finish its round 
 
 ## Errors and recovery
 
-`status` shows the original Codex safety message if a review is stopped by a safeguard. The controller waits for the owner's decision on resuming that round.
+Open `INCIDENTS.md` to see each flagged activity, its occurrences and its feedback status. In the local `settings.json`, set `autoSubmitFeedback` to `true` to report distinct terminal cybersecurity stops through your signed-in Codex account. New installations default to `false`. Reports include your project description, the current check, available checkpoint counts, revision, model, timestamps and thread/turn IDs. Use shareable wording for the project description and check. Logs and attachments are disabled. [Codex feedback API](https://learn.chatgpt.com/docs/app-server)
+
+Repeat occurrences stay on the same case. If the activity is unclear, the controller leaves it for local review. If delivery loses its acknowledgment, the case shows **Upload awaiting confirmation** and repeat submissions are suppressed. A connection failure before dispatch leaves the case available for `incidents send CASE-ID`.
+
+If Codex explicitly announces a retry for a cybersecurity warning, the controller checks the same turn’s server status once per round and follows it if it is still running or has completed. A final safety decision, a repeated warning, or an inconclusive check stops the controller with its checkpoint and the original message. The owner decides when to resume.
+
+Give a second reviewer the local `INCOMPLETE.md`. It links saved checks from rounds interrupted by a safety stop to their pinned revisions. Ask for an independent assessment of the recorded observations. You can add context in `runs/<id>/EVIDENCE-NOTE.md` and keep responses in `runs/<id>/ASSESSMENT.md`. Refresh the index with `node audit.mjs incomplete`. A round that later publishes appears under completed work. To begin a separate investigation, choose a different question in `STRATEGY.md` and use `start --new` with the desired deadline.
 
 `status` checks the controller's live lock and its durable record in `state/controller.json`. An operational failure shows **Stopped on error** with its reason. A missing process whose last recorded phase was active shows **Interrupted**. The controller tries to notify the configured chat on a terminal error and when a reviewer completes its first round with no new important findings. `state/last-alert.json` records the reason, run ID, time and queue receipt. A hard shutdown can occur before an alert is sent. The status command still detects the interrupted checkpoint after reboot.
 
@@ -65,7 +76,11 @@ If the interruption fell between rounds, the last completed report determines wh
 
 ## Handling a completed report
 
-Open `reports/` yourself or ask any local Codex chat to check it. To send automatic alerts to one chat, set `supervisor` in `settings.json` to that chat’s thread ID before the next campaign. The controller then uses the local Codex CLI to queue a message and request a wake-up. `state/notification.json` records the delivery attempt. Even if the CLI accepts the message, the chat may stay idle. Another chat can check the same inbox with the existing alert settings.
+Open `reports/` yourself or ask any local Codex chat to check it. For automatic alerts, set `supervisor` in `settings.json` to the receiving chat’s thread ID before the next campaign or graceful restart. The configured CLI must list `--resume` in `queue --help`.
+
+Start the local daemon with `codex app-server daemon start`. On Windows with an npm installation, use `codex.cmd` for this command if the VS Code executable reports an incomplete package. After a reboot, run the start command again when resuming reviews. `codex app-server daemon version` checks whether the daemon is running.
+
+`state/notification.json` records the last inbox alert. A missing-daemon warning means the message is already queued. Open the receiving chat to pick it up. An open client can consume its own queue while it holds the thread. [Codex queue reference](https://developers.openai.com/codex/cli/reference#codex-queue)
 
 On receipt of a completed external review, save its original under `sources/` and add the claims to `FINDINGS.md` as reported. For every finding, preserve the original reporter and ID, revision, reproducer and first divergence. Record additional independent sources on the same row. Whether you handle the report personally or delegate it to Codex, verify each finding against the pinned evidence and current code, run the relevant checks after a fix, and record the outcome. Use `fixed in working tree` until a fixing commit is identified and checked. Keep unresolved language decisions open for discussion. For Codex reports, `finish` requires a resolved ledger entry for every published mechanism key, including a minor finding if it was formally reported. A report without new keys can be archived once its coverage and blind spots have been read.
 
