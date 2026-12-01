@@ -1,0 +1,76 @@
+# Evidence for an audit round
+
+Work in the round's private `work` directory. The audit folder in `BRIEF.md` contains `evidence.mjs`. The reviewer executes its own probes. The controller reads the saved evidence during publication. The supervisor can point the same command at a fixing checkout, including a working tree.
+
+## Run a portable witness
+
+From `work`, the following PowerShell commands run one witness on the isolated audited checkout and save its receipt. The optional `--case KEY` selects a case in a multi-case probe.
+
+```powershell
+$runner = '../../../evidence.mjs'
+node $runner ./probe.mjs ../source --save ./base.json
+```
+
+The runner supplies an absolute checkout path in `process.argv[2]` and the optional case in `process.argv[3]`. Resolve **all tested runtime code** and repository test helpers from that argument. Keep the retained probe self-contained with Node built-ins or import helpers from the target checkout. Use the same probe file, case, Node version and expectations across comparisons. The probe runs with `--expose-gc`. The default timeout is 120 seconds. Use `--timeout SECONDS` when a longer observation is necessary.
+
+The final stdout line is JSON containing the checkout actually used and named checkpoints. Each checkpoint records its coverage area, expected and actual observation, and Boolean pass. A measured defect is a completed probe. Let failures of the harness, import or setup escape. The runner exits 0 if all checkpoints pass, 1 for a completed witness with a failing checkpoint, and 2 for an unusable run. A killed subprocess, timeout, or uncaught exception supplies no red proof. Handle an expected kernel crash at its own causal boundary and retain a healthy opposite control.
+
+```js
+import path from "node:path"
+import { pathToFileURL } from "node:url"
+
+const checkout = process.argv[2]
+const runtime = await import(pathToFileURL(path.join(checkout, "src/index.js")).href)
+// Run the supported program on this runtime. Observe the earlier reader
+// and the opposite control in separate executions when they can interact.
+console.log(JSON.stringify({ checkout, points: {
+    "held-tail": { area: "progress", expected: "B", actual: observed, pass: observed === "B" },
+    "ambiguous-tail": { area: "progress", expected: "pending", actual: control, pass: control === "pending" }
+} }))
+```
+
+The tool records Git HEAD, tracked patch digest, untracked-file status, Node version, case, probe digest, elapsed seconds and observations. Save receipts outside the tested checkout. A changed working tree is useful for repair verification. The audited baseline and any claimed previous fix require clean checkouts.
+
+## Report structure
+
+Use `commit`, `verdict`, `summary`, `design` (`pattern`, `candidate`, `evaluation`), `findings`, `coverage`, `checks`, `known`, `gaps`, `blockingGaps`, `questions` and `next`. The last four lists hold plain strings, and `next` names a different falsifiable experiment. For `incomplete` the commit, verdict and concrete summary suffice. A completed report uses `findings` or `no-new`, covers every configured area and has an empty `blockingGaps` list.
+
+From the round’s `work` directory, run `node ../../../audit.mjs check` to validate your saved `result.json` before handing it over. From the audit folder use `node audit.mjs check RUN-ID`. This read-only command runs the same evidence and ledger checks as publication. It takes no model turn and invokes no probes.
+
+Register retained checks once, for example:
+
+```json
+{"id":"early","probe":"probe.mjs","receipt":"base.json"}
+```
+
+Use the coverage keys from the round?s settings. The starter profile uses `progress`, `ordering and repair`, `representation and identity`, `ownership`, `work` and `method and cursor surface`. Each maps to a nonempty list of evidence references. The following are alternative *entries in one area's list*.
+
+```json
+[{"check":"early","point":"held-tail"}]
+```
+
+A fresh checkpoint must belong to that area on the audited SHA. One probe may provide distinct observations for several areas. Each failing checkpoint on the current clean source needs its defect finding. Optional blind spots belong in `gaps`. Keep at least one fresh probe on the pinned source. Avoid rerunning release-scale tests when a saved result applies.
+
+- To cite a previously published round, use `{"run":"ROUND-ID","check":"early","point":"held-tail","because":"Same producer, read path and schedule","inputs":["src","test/ordered-thenable.js"]}`. Cite its original measured check. The controller checks the published round, retained witness and receipt, revision, checkpoint, positive result, and coverage area.
+- For an imported or historical result, keep the original receipt under the audit folder's `sources/`. Use `{"source":"prior-review.md","commit":"FULL_REVIEWED_SHA","excerpt":"exact passage containing the applicable measured result","because":"Explain the case, area, host outcomes, settings and why the prior observation applies","inputs":["relevant/source.js","relevant/test.js"]}`. The file must contain the original SHA and the exact excerpt. Use a different excerpt for a different obligation. The supervisor evaluates semantic relevance.
+- Across commits, list the complete tracked code, test/loader, contract and configuration inputs on which the cited check depends. A directory is acceptable. Git must show identical entries at both revisions. Changed or missing inputs call for a focused fresh check. On the same SHA, `inputs` may be omitted.
+
+## Findings and regressions
+
+Every finding includes `kind` (`defect`, `simplification`, or `improvement`), `key`, `title`, `impact`, `location`, `contract`, `cause`, `program`, `schedule`, `expected`, `actual`, `control`, `fix` and relative `probe`. A defect adds `"replay":{"check":"early","point":"held-tail","opposite":"ambiguous-tail"}`. The first point must fail and the distinct opposite must pass. Capture another defect separately if it needs another checkpoint.
+
+For a recurrence, retain the same key and add `"fixed":"previous-fix"` inside `replay`. Register `previous-fix` as a second check using the exact same probe and case on a clean checkout of the ledger's fixing commit. Both points must pass there. An unproved recurrence on a post-fix revision keeps the round incomplete. A pre-fix reproduction corroborates the old finding. Repeated reports for an already reopened episode corroborate it. When the supervisor closes the episode, keep the fixing SHA in the last ledger column and retain the earlier report and repair history.
+
+When the supervisor fixes a reported defect, run the report’s command on the fixing checkout and append `--save` with the `repair-KEY.json` path printed in the report. `finish` checks both original expectations and the recorded fixing SHA before archiving a committed fix. A `fixed in working tree` disposition uses the same command on the tracked patch. Its receipt and patch stay with the original report.
+
+## Deletion experiments
+
+Use a separate Git checkout in `work` at the audited SHA. Route the callers through the proposed owner and remove the old decision, state or subscription. Keep probes, logs and receipts outside the trial checkout. Use `git add -N` on any new implementation file in the scratch checkout so its contents appear in the patch. Run the same command with the trial checkout and `--save trial.json`. The runner also saves `trial.json.patch` for a tracked change.
+
+Classify a recommendation that relies on removing duplicate handling as `kind: "simplification"` and attach the following `experiment` to that finding. Use a single retained witness with separate positive and opposite checkpoints. All baseline checkpoints must pass and the trial must retain them with identical expectations. The trial uses the same commit, witness, case and Node version, and retains a diff with a deletion. A supported trial must pass every checkpoint. Explain which production decision disappeared, which callers now use the shared owner, and how the opposite control could disprove the claim.
+
+```json
+{"baseline":"early","trial":"without-duplicate","point":"normal-selection","opposite":"unchanged-width","removed":"The second subscription in the named reader","owner":"The source selection fact that now wakes both readers","outcome":"supports"}
+```
+
+For a refuted idea, attach the experiment to `design` with `"outcome":"refutes"`. One of the named points must fail on the scratch change; retain the observation that requires a separate path. A round can report no new finding after rejecting a simplification this way.

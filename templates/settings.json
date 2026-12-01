@@ -1,0 +1,25 @@
+{
+  "name": "Array kernel",
+  "effort": "ultra",
+  "repo": "",
+  "codex": "codex",
+  "supervisor": "",
+  "roundMinutes": 45,
+  "coverage": [
+    "progress",
+    "ordering and repair",
+    "representation and identity",
+    "ownership",
+    "work",
+    "method and cursor surface"
+  ],
+  "lenses": [
+    "Compare an early reader with a fresh reader of the same capture while one dependency stays pending.",
+    "Follow an earlier failure across a read, a mutation and a repair. Observe which effects ran and what remains visible.",
+    "Construct equal-looking sparse results by different routes. Check holes, identities and the data visible through older captures.",
+    "Pair a discarded capture with a surviving holder. Check the exact point at which excluded data becomes collectible.",
+    "Grow the command history on a fixed input. Count actual work and confirm that a positive control exercises the counter.",
+    "Vary bounded pulls, early exit and simultaneous readers while fixing inputs and host outcomes.",
+    "Trace a duplicated decision to its owner. Delete the duplicate in a private trial and test the case most likely to require the two paths."
+  ]
+}

@@ -1,0 +1,20 @@
+# This checkout also holds private settings, prompts, source snapshots and reports.
+# Stage only the public distribution. Keep new files private by default.
+/*
+!/.gitignore
+!/.gitattributes
+!/LICENSE
+!/README.md
+!/START-HERE.md
+!/EVIDENCE.md
+!/audit.mjs
+!/audit.test.mjs
+!/evidence.mjs
+!/reports.mjs
+!/reviewer.mjs
+!/templates/
+/templates/*
+!/templates/settings.json
+!/templates/REVIEW.md
+!/templates/STRATEGY.md
+!/templates/FINDINGS.md

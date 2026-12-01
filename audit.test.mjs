@@ -1,0 +1,730 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
+import { digest, git, read, readJson, replay, save } from "./evidence.mjs"
+import { archive, checkSource, freeze, inventory, ledger, publish, publishedReport, recordReopenings,
+    reportFiles, updateStrategy, validate } from "./reports.mjs"
+import { campaign, endTime, firstClean, launchOptions, nextRound, runOne, stateLabel, stopReason, terminalAlert } from "./audit.mjs"
+import { reviewRound } from "./reviewer.mjs"
+
+const config = { name: "Example feature", coverage: ["outcomes", "lifetime"] }
+function temporary(t) {
+    const parent = fs.realpathSync(os.tmpdir())
+    const dir = fs.mkdtempSync(path.join(parent, "codex-review-check-"))
+    t.after(() => {
+        const target = fs.realpathSync(dir)
+        if (path.dirname(target) !== parent || !path.basename(target).startsWith("codex-review-check-"))
+            throw new Error("Unexpected temporary directory")
+        fs.rmSync(target, { recursive: true, force: true, maxRetries: 3 })
+    })
+    return dir
+}
+function repoCommit(repo, title) {
+    git(repo, "-c", "user.name=Offline fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", "commit", "-qm", title)
+}
+test("public setup initializes a stopped checkout and keeps local settings and evidence out of Git", t => {
+    const root = temporary(t), review = path.join(root, "review")
+    fs.mkdirSync(review)
+    git(review, "init", "-q")
+    const source = path.dirname(fileURLToPath(import.meta.url))
+    for (const file of [".gitignore", "audit.mjs", "reports.mjs", "evidence.mjs", "reviewer.mjs", "templates"])
+        fs.cpSync(path.join(source, file), path.join(review, file), { recursive: true })
+    const target = sampleRepo(root)
+    const revision = target.commit("target")
+    const command = (...args) => {
+        const reply = spawnSync(process.execPath, ["audit.mjs", ...args], { cwd: review, encoding: "utf8", windowsHide: true })
+        assert.equal(reply.status, 0, reply.stderr)
+        return reply.stdout
+    }
+    command("init", target.repo)
+    assert.match(command("status"), new RegExp("^Stopped .*" + revision.slice(0, 12)))
+    assert.deepEqual(fs.readdirSync(path.join(review, "state")), [])
+    const settingsFile = path.join(review, "settings.json"), local = readJson(settingsFile)
+    assert.equal(path.resolve(local.repo), target.repo)
+    assert.equal(local.effort, "ultra")
+    assert.equal(local.supervisor, "")
+    local.supervisor = "operator-selected-route"
+    save(settingsFile, local)
+    fs.writeFileSync(path.join(review, "STRATEGY.md"), "Operator's local notes")
+    command("init", target.repo)
+    assert.deepEqual(readJson(settingsFile), local)
+    assert.equal(read(path.join(review, "STRATEGY.md")), "Operator's local notes")
+    const privateFiles = ["settings.json", "FINDINGS.md", "STRATEGY.md", "REVIEW.md", "reports/pending.md",
+        "runs/source.js", "state/controller.json", "sources/original.md", "dependencies/entry", ".env", "templates/local.json"]
+    const ignored = git(review, "check-ignore", "--no-index", "--", ...privateFiles).split(/\r?\n/)
+    assert.deepEqual(ignored, privateFiles)
+    assert.ok(git(review, "ls-files", "--others", "--exclude-standard").split(/\r?\n/).includes("templates/settings.json"))
+})
+test("a new snapshot reads current HEAD and excludes every uncommitted layer", t => {
+    const home = temporary(t), repo = path.join(home, "test repo")
+    fs.mkdirSync(repo)
+    git(repo, "init", "-q")
+    const tracked = path.join(repo, "value")
+    fs.writeFileSync(tracked, "v1")
+    git(repo, "add", "value")
+    repoCommit(repo, "one")
+    fs.writeFileSync(tracked, "v2")
+    git(repo, "add", "value")
+    fs.writeFileSync(tracked, "v3")
+    fs.writeFileSync(path.join(repo, "scratch"), "local")
+    const dirty = git(repo, "status", "--porcelain")
+    const a = path.join(home, "a"), b = path.join(home, "b"), first = freeze(repo, a)
+    assert.equal(read(path.join(a, "value")), "v1")
+    assert.ok(!fs.existsSync(path.join(a, "scratch")))
+    assert.equal(git(repo, "status", "--porcelain"), dirty)
+    repoCommit(repo, "two")
+    const second = freeze(repo, b)
+    assert.notEqual(first, second)
+    assert.equal(read(path.join(b, "value")), "v2")
+    checkSource(a, first)
+    assert.equal(read(path.join(a, "value")), "v1")
+    fs.writeFileSync(path.join(a, "value"), "edited")
+    assert.throws(() => checkSource(a, first), /pinned commit/)
+})
+const sha = "a".repeat(40)
+function fixture(t) {
+    const home = temporary(t)
+    for (const d of ["reports/finished", "state", "runs", "sources"]) fs.mkdirSync(path.join(home, d), { recursive: true })
+    fs.writeFileSync(path.join(home, "FINDINGS.md"), "# Ledger\n")
+    fs.writeFileSync(path.join(home, "STRATEGY.md"), "initial\n")
+    return home
+}
+function exampleResult(commit = sha) {
+    const f = { key: "share-one-decision", kind: "simplification", title: "Use the same width decision", impact: "One fewer duplicated condition",
+        location: "fixture.js:4, fixture.js:18", contract: "Both readers use the same width", cause: "Two readers encode identical arithmetic",
+        program: "Front/back reads at the boundary", schedule: "Hold width, then decide it", expected: "Both answer 1",
+        actual: "Both answer 1 using separate arithmetic", control: "Offset from the boundary changes both readers' answer", fix: "Retire second arithmetic rule", probe: "probe.mjs",
+        experiment: { baseline: "baseline", trial: "trial", point: "front", opposite: "retained", removed: "Second reader branch", owner: "Shared width", outcome: "supports" } }
+    return { commit, verdict: "findings", findings: [f], summary: "Equivalent routes can share one decision.",
+        design: {pattern: "Width recomputed twice", candidate: "One owner", evaluation: "Preserve the offset control"},
+        coverage: { outcomes: [{check:"baseline",point:"front"}], lifetime: [{check:"baseline",point:"retained"}] },
+        checks: [{ id:"baseline", probe:"probe.mjs", receipt:"base.json" }, { id:"trial", probe:"probe.mjs", receipt:"trial.json" }],
+        known: [], gaps: [], blockingGaps: [], questions: [], next: "Test two disjoint crops with a shared cut" }
+}
+function fixtureEvidence(commit) {
+    const probe = "export const observation = 1\n"
+    const diff = "diff --git a/engine.js b/engine.js\n--- a/engine.js\n+++ b/engine.js\n@@ -1,2 +1 @@\n-return duplicate()\n return shared()\n"
+    const base = { version:1, commit, patch:null, untracked:false, case:null, node:process.version, seconds:0.1, probeHash:digest(probe),
+        points:{front:{area:"outcomes",expected:"1",actual:"1",pass:true},retained:{area:"lifetime",expected:"older child",actual:"older child",pass:true}} }
+    return { "probe.mjs":probe, "base.json":JSON.stringify(base), "trial.json":JSON.stringify({...base,patch:digest(diff)}), "trial.json.patch":diff }
+}
+function writeFixtureEvidence(work, commit) {
+    for (const [name, value] of Object.entries(fixtureEvidence(commit))) fs.writeFileSync(path.join(work, name), value)
+}
+function round(home, id) {
+    const run = path.join(home, "runs", id), work = path.join(run, "work")
+    fs.mkdirSync(work, { recursive: true })
+    writeFixtureEvidence(work, sha)
+    const result = exampleResult()
+    save(path.join(work, "result.json"), result)
+    const meta = { id, commit: sha, model: "mock", threadId: "mock", effort: "ultra" }
+    return { run, work, result, meta, release: () => publish(home, run, validate(work, sha, config.coverage), meta, config) }
+}
+test("a design-only finding reaches the inbox, retains evidence and cannot be archived before disposition", t => {
+    const home = fixture(t), a = round(home, "one")
+    const file = a.release(), original = read(file)
+    assert.deepEqual(reportFiles(home), [file])
+    assert.match(original, /Design review/)
+    assert.match(original, /simplification/)
+    assert.deepEqual(inventory(home).rows[0].keys, ["share-one-decision"])
+    const second = round(home, "two")
+    assert.match(read(second.release()), /"verdict":"no-new"/)
+    assert.throws(() => archive(home, "one.md", "handled"), /FINDINGS/)
+    fs.appendFileSync(path.join(home, "FINDINGS.md"), "| `share-one-decision` | proposed | Codex and Claude |\n")
+    assert.throws(() => archive(home, "one.md", "waiting"), /FINDINGS/)
+    fs.writeFileSync(path.join(home, "FINDINGS.md"), "| `share-one-decision` | implemented at commit | Codex and Claude | f00d | checks |\n")
+    const filed = archive(home, "one.md", "Both public routes now share their width rule in f00d")
+    assert.equal(read(filed), original)
+    assert.equal(readJson(path.join(home, "state", "one.md.disposition.json")).report, "one.md")
+    assert.equal(ledger(home).size, 1)
+    const indexed = inventory(home)
+    assert.ok(indexed.rows.find(r => r.id === "one").disposition.includes("f00d"))
+    assert.match(read(round(home, "three").release()), /Previously registered mechanism/)
+})
+test("already known external mechanisms are suppressed before the supervisor has a Codex report", t => {
+    const home = fixture(t)
+    fs.appendFileSync(path.join(home, "FINDINGS.md"), "| `share-one-decision` | confirmed | Gemini | abc |\n")
+    const receipt = read(round(home, "one").release())
+    assert.match(receipt, /"verdict":"no-new"/)
+    assert.match(receipt, /Previously registered mechanism share-one-decision/)
+})
+test("incomplete, wrong-revision and unsupported reports stay in scratch", t => {
+    const home = fixture(t), a = round(home, "one"), file = path.join(a.work, "result.json")
+    const rejected = (mutate, expected) => {
+        const r = structuredClone(a.result)
+        mutate(r)
+        save(file, r)
+        assert.throws(a.release, expected)
+        assert.deepEqual(reportFiles(home), [])
+    }
+    rejected(r => { r.verdict = "incomplete" }, /incomplete/)
+    rejected(r => { r.commit = "b".repeat(40) }, /Wrong commit/)
+    rejected(r => { r.verdict = "no-new" }, /disagree/)
+    rejected(r => { delete r.design }, /design/)
+    rejected(r => { delete r.findings[0].cause }, /cause/)
+    rejected(r => { delete r.coverage.lifetime }, /lifetime/)
+    rejected(r => { r.checks = [] }, /probe/)
+    rejected(r => { r.findings[0].probe = "../work-missing" }, /ENOENT/)
+    fs.writeFileSync(path.join(a.run, "outside"), "outside evidence")
+    rejected(r => { r.checks[0].probe = "../outside" }, /under the evidence directory/)
+    fs.writeFileSync(path.join(a.work, "empty"), "")
+    rejected(r => { r.findings[0].probe = "empty" }, /nonempty/)
+})
+test("a genuine no-new round preserves the rejected design idea and evidence", t => {
+    const h = fixture(t), a = round(h, "one")
+    a.result.verdict = "no-new"
+    a.result.findings = []
+    a.result.design.evaluation = "The opposite control requires separate writes."
+    save(path.join(a.work, "result.json"), a.result)
+    const report = read(a.release())
+    assert.match(report, /"verdict":"no-new"/)
+    assert.match(report, /opposite control/)
+    assert.equal(reportFiles(h).length, 1)
+})
+function sampleRepo(home) {
+    const repo = path.join(home, "tested checkout")
+    fs.mkdirSync(repo)
+    git(repo, "init", "-q")
+    const write = (name, value) => fs.writeFileSync(path.join(repo, name), value)
+    const commit = title => {
+        git(repo, "add", "-A")
+        repoCommit(repo, title)
+        return git(repo, "rev-parse", "HEAD")
+    }
+    write("policy.txt", "Both access routes include the boundary.\n")
+    return { repo, write, commit }
+}
+const healthy = "const primary = n => n >= 3\nconst second = n => n >= 3\nexport { primary, second }\n"
+const faulty = healthy.replace("primary = n => n >= 3", "primary = n => n > 3")
+const portable = [
+    'import path from "node:path"',
+    'import { pathToFileURL } from "node:url"',
+    'const checkout = process.argv[2]',
+    'const { primary, second } = await import(pathToFileURL(path.join(checkout,"subject.mjs")).href)',
+    'const point = (area, actual) => ({area, expected:"true", actual:String(actual), pass:actual === true})',
+    'console.log(JSON.stringify({checkout, points:{front:point("outcomes",primary(3)), retained:point("lifetime",second(3))}}))'
+].join("\n")
+function observedRound(home, id, commit, repo) {
+    const a = round(home, id)
+    a.meta.commit = a.result.commit = commit
+    a.meta.roundInChat = 1
+    a.result.checks = [{id:"baseline",probe:"probe.mjs",receipt:"base.json"}]
+    const probe = path.join(a.work, "probe.mjs")
+    fs.writeFileSync(probe, portable)
+    const capture = (dir, name = "base.json") => replay(probe, dir, {receiptFile:path.join(a.work,name)})
+    const verified = () => {
+        save(path.join(a.work, "result.json"), a.result)
+        return validate(a.work, commit, config.coverage, repo)
+    }
+    const release = () => publish(home, a.run, verified(), a.meta, {...config,repo})
+    return {...a, probe, capture, verified, release}
+}
+function noFindings(result) {
+    result.verdict = "no-new"
+    result.findings = []
+}
+test("a clean pass requires distinct observed coverage and preserves an unresolved round", t => {
+    const home = fixture(t), a = round(home, "missing")
+    noFindings(a.result)
+    const check = () => { save(path.join(a.work,"result.json"),a.result); return a.release() }
+    const base = structuredClone(a.result.coverage)
+    a.result.coverage = {outcomes:"not examined",lifetime:"not examined"}
+    assert.throws(check,/coverage/)
+    a.result.coverage = {...base,lifetime:base.outcomes}
+    assert.throws(check,/does not cover lifetime/)
+    a.result.coverage = base
+    a.result.blockingGaps = ["An open issuer was never checked"]
+    assert.throws(check,/outstanding required work/)
+    a.result.blockingGaps = []
+    const receipt = readJson(path.join(a.work,"base.json"))
+    receipt.points.front.pass = false
+    save(path.join(a.work,"base.json"),receipt)
+    assert.throws(check,/Unresolved failed checkpoint/)
+    const entry = {source:"older.md",commit:sha,excerpt:"Pinned outcome passed.",because:"Same contract and schedule"}
+    fs.writeFileSync(path.join(home,"sources","older.md"),sha+"\nPinned outcome passed.")
+    a.result.coverage = {outcomes:[entry],lifetime:[entry]}
+    assert.throws(check,/distinct observed results/)
+    assert.deepEqual(reportFiles(home),[])
+})
+test("published coverage can cross an unrelated commit, but cannot outlive a changed dependency or receipt", t => {
+    const home = fixture(t), {repo,write,commit} = sampleRepo(home)
+    write("subject.mjs",healthy)
+    const first = commit("working")
+    const a = observedRound(home,"earlier",first,repo)
+    noFindings(a.result)
+    a.capture(repo)
+    a.release()
+    archive(home,"earlier.md","Read both observed checkpoints")
+    write("notes.txt","unrelated")
+    const next = commit("notes")
+    const b = observedRound(home,"later",next,repo)
+    noFindings(b.result)
+    b.capture(repo)
+    const prior = {run:"earlier",check:"baseline",point:"retained",inputs:["subject.mjs","policy.txt"],because:"Code and the boundary contract are identical"}
+    b.result.coverage.lifetime = [prior]
+    assert.doesNotThrow(b.verified)
+    b.result.coverage.lifetime = [{...prior,point:"front"}]
+    assert.throws(b.verified,/does not cover lifetime/)
+    b.result.coverage.lifetime = [{...prior,inputs:["notes.txt"]}]
+    assert.throws(b.verified,/missing/)
+    b.result.coverage.lifetime = [{...prior,run:"unpublished"}]
+    assert.throws(b.verified,/no published receipt/)
+    b.result.coverage.lifetime = [prior]
+    const original = path.join(a.work,"base.json")
+    const receipt = readJson(original)
+    receipt.points.retained.actual = "edited after publication"
+    save(original,receipt)
+    assert.throws(b.verified,/differs from its published evidence/)
+    const entry = {source:"independent.md",commit:first,excerpt:"Passing control at the lifetime boundary.",because:prior.because,inputs:prior.inputs}
+    fs.writeFileSync(path.join(home,"sources",entry.source),first+"\n"+entry.excerpt)
+    b.result.coverage.lifetime = [entry]
+    assert.doesNotThrow(b.verified)
+    b.result.coverage.lifetime = [{...entry,excerpt:"an invented passage"}]
+    assert.throws(b.verified,/lacks its stated revision or result/)
+    write("policy.txt","The boundary changed.")
+    const c = observedRound(home,"changed",commit("new contract"),repo)
+    noFindings(c.result)
+    c.capture(repo)
+    c.result.coverage.lifetime = [entry]
+    assert.throws(c.verified,/inputs changed/)
+})
+test("the same portable witness reopens a fixed key once and a first-round recurrence continues its chat", t => {
+    const home = fixture(t), {repo,write,commit} = sampleRepo(home)
+    write("subject.mjs",faulty)
+    const old = commit("first bug"), checkedOld = path.join(home,"old")
+    freeze(repo,checkedOld,old)
+    write("subject.mjs",healthy)
+    const fix = commit("correct inclusive bound"), checkedFix = path.join(home,"original fix")
+    freeze(repo,checkedFix,fix)
+    write("subject.mjs",faulty)
+    const later = commit("regressed bound")
+    const key = "inclusive-bound", ledgerFile = path.join(home,"FINDINGS.md")
+    fs.writeFileSync(ledgerFile,"| \x60"+key+"\x60 | fixed at commit | Claude F1 | faulty | repaired | original evidence | \x60"+fix+"\x60 |\n")
+    const prepare = (id, sha, source) => {
+        const a = observedRound(home,id,sha,repo)
+        const f = a.result.findings[0]
+        f.kind = "defect"
+        f.key = key
+        delete f.experiment
+        f.replay = {check:"baseline",point:"front",opposite:"retained"}
+        a.capture(source)
+        return a
+    }
+    const before = prepare("old-repro",old,checkedOld)
+    assert.match(read(before.release()),/"verdict":"no-new"/)
+    const a = prepare("regressed",later,repo)
+    assert.throws(a.release,/need the same witness passing/)
+    assert.equal(publishedReport(home,"regressed"),undefined)
+    a.result.findings[0].replay.fixed = "previous-fix"
+    a.result.checks.push({id:"previous-fix",probe:"probe.mjs",receipt:"fixed.json"})
+    a.capture(checkedFix,"fixed.json")
+    const report = read(a.release())
+    assert.match(report,/Passing replay at the original fix/)
+    const header = publishedReport(home,"regressed")
+    assert.equal(header.verdict,"findings")
+    assert.equal(header.reopens[key],fix)
+    const row = ledger(home).get(key)
+    assert.equal(row.status,"reopened")
+    assert.equal(row.fixCommit,fix)
+    assert.match(row.line,/Claude F1.*original evidence.*regressed\/work/)
+    recordReopenings(home,header)
+    assert.equal(ledger(home).get(key).line,row.line)
+    save(path.join(a.run,"run.json"),{...a.meta,handoffComplete:true})
+    assert.deepEqual(nextRound(home,"regressed"),{roundInChat:2,carryThread:"mock"})
+    assert.match(read(prepare("corroborated",later,repo).release()),/"verdict":"no-new"/)
+    assert.throws(()=>archive(home,"regressed.md","old disposition"),/disposition/)
+    fs.writeFileSync(ledgerFile,read(ledgerFile).replace("| reopened |","| fixed at commit |"))
+    assert.throws(()=>archive(home,"regressed.md","reuse old fixing SHA"),/new fix/)
+    write("subject.mjs",healthy)
+    const newerFix = commit("restore bound")
+    fs.writeFileSync(ledgerFile,read(ledgerFile).replace(fix+"\x60 |",newerFix+"\x60 |"))
+    assert.throws(()=>archive(home,"regressed.md","claimed fixed"),/Save the fixing replay/)
+    a.capture(checkedOld,"repair-"+key+".json")
+    assert.throws(()=>archive(home,"regressed.md","wrong behavior"),/must pass the original/)
+    a.capture(checkedFix,"repair-"+key+".json")
+    assert.throws(()=>archive(home,"regressed.md","wrong revision"),/clean checkout/)
+    a.capture(repo,"repair-"+key+".json")
+    assert.ok(fs.existsSync(archive(home,"regressed.md","Passed original witness at "+newerFix)))
+    assert.equal(ledger(home).size,1)
+})
+test("scratch deletion trials retain the bytes, normal outcome and discriminating opposite; a harmful deletion is reportable", t => {
+    const home = fixture(t), {repo,write,commit} = sampleRepo(home)
+    write("subject.mjs",healthy)
+    const sha = commit("two equivalent paths"), scratch = path.join(home,"copy")
+    freeze(repo,scratch,sha)
+    const a = observedRound(home,"trial",sha,repo)
+    a.capture(repo)
+    a.result.checks.push({id:"trial",probe:"probe.mjs",receipt:"trial.json"})
+    const module = path.join(scratch,"subject.mjs")
+    fs.writeFileSync(module,"const primary = n => n >= 3\nexport { primary, primary as second }\n")
+    a.capture(scratch,"trial.json")
+    assert.doesNotThrow(a.verified)
+    const diff=path.join(a.work,"trial.json.patch"), bytes=fs.readFileSync(diff)
+    fs.appendFileSync(diff,"changed\n")
+    assert.throws(a.verified,/patch must match/)
+    fs.writeFileSync(diff,bytes)
+    const bad = healthy.replace("const second = n => n >= 3","const second = n => n > 3")
+    fs.writeFileSync(module,bad)
+    a.capture(scratch,"trial.json")
+    assert.throws(a.verified,/outcome disagrees/)
+    const proposal = a.result.findings[0].experiment
+    a.result.design.experiment = {...proposal,outcome:"refutes"}
+    noFindings(a.result)
+    assert.match(read(a.release()),/Tested patch.*Baseline.*Trial/)
+    checkSource(repo,sha)
+    fs.writeFileSync(module,healthy+"// only an addition\n")
+    a.capture(scratch,"trial.json")
+    assert.throws(a.verified,/remove an existing line/)
+})
+test("the replay command distinguishes measured failure, passing controls, harness failure and timeout", t => {
+    const home = fixture(t), {repo,write,commit} = sampleRepo(home)
+    write("subject.mjs",faulty)
+    commit("bug")
+    const probe = path.join(home,"test with spaces.mjs"), receipt = path.join(home,"measured.json")
+    fs.writeFileSync(probe,portable)
+    const cli = fileURLToPath(new URL("./evidence.mjs",import.meta.url))
+    const run = (...args) => spawnSync(process.execPath,[cli,probe,repo,...args],{encoding:"utf8",windowsHide:true})
+    assert.equal(run("--save",receipt).status,1)
+    assert.equal(readJson(receipt).points.retained.pass,true)
+    write("subject.mjs",healthy)
+    commit("fix")
+    assert.equal(run().status,0)
+    fs.writeFileSync(probe,'throw new Error("setup failed")')
+    const unavailable = path.join(home,"unusable.json")
+    assert.equal(run("--save",unavailable).status,2)
+    fs.writeFileSync(probe,"setInterval(()=>{},5000)")
+    assert.equal(run("--timeout","1","--save",unavailable).status,2)
+    assert.equal(fs.existsSync(unavailable),false)
+})
+test("self-edits take effect on the next round and preserve concurrent operator edits", t => {
+    const h = fixture(t), a = round(h, "one"), active = path.join(h, "STRATEGY.md"), before = digest(read(active))
+    assert.equal(updateStrategy(h, a.run, before), "unchanged")
+    fs.writeFileSync(path.join(a.work, "NEXT-STRATEGY.md"), "test two equivalent forms")
+    assert.equal(updateStrategy(h, a.run, before), "updated")
+    assert.equal(read(active), "test two equivalent forms\n")
+    fs.writeFileSync(active, "operator's revised tactic")
+    assert.match(updateStrategy(h, a.run, before), /concurrent edit preserved/)
+    assert.equal(read(active), "operator's revised tactic")
+})
+test("manual stop and absolute deadline prevent a restart; an explicit later campaign has a new window", () => {
+    assert.equal(stopReason(100, 500, 99, 499), undefined)
+    assert.equal(stopReason(100, 500, 100, 101), "stop requested")
+    assert.equal(stopReason(100, 500, undefined, 500), "time window ended")
+    assert.equal(stopReason(501, 700, 500, 502), undefined)
+    assert.equal(endTime(["--hours", "2"], 1000), 7201000)
+    assert.equal(endTime(["--until", "2030-01-01T00:00:00Z"], 0), Date.parse("2030-01-01T00:00:00Z"))
+    assert.throws(() => endTime(["--until", "2030-01-01T00:00:00"], 0), /future deadline/)
+    assert.throws(() => endTime(["--hours", "-1"], 0), /future deadline/)
+})
+test("only a completed first-round no-new verdict stops a repeating campaign", async () => {
+    const passes = [{ verdict: "findings", roundInChat: 1 }, { verdict: "findings", roundInChat: 2 },
+        { verdict: "no-new", roundInChat: 3 }, { verdict: "no-new", roundInChat: 1 }]
+    let count = 0
+    assert.equal(await campaign("start", () => undefined, () => passes[count++], () => assert.fail()), firstClean)
+    assert.equal(count, 4)
+    assert.equal(await campaign("once", () => undefined, () => passes[0], () => assert.fail()), "single round complete")
+    assert.equal(await campaign("start", () => undefined, () => passes[3], () => assert.fail()), firstClean)
+    assert.equal(await campaign("start", () => "stop requested", () => assert.fail("must not start"), () => assert.fail()), "stop requested")
+})
+test("transient launch failures retry once and reported effort mismatch ends the simulated campaign immediately", async () => {
+    let count = 0, retries = 0
+    const failing = () => { count++; throw new Error("transport unavailable") }
+    await assert.rejects(campaign("start", () => undefined, failing, () => { retries++ }), /transport unavailable/)
+    assert.equal(count, 2)
+    assert.equal(retries, 1)
+    const mismatch = () => { throw new Error("Reasoning effort mismatch") }
+    await assert.rejects(campaign("start", () => undefined, mismatch, () => assert.fail("must not start another chat")), /Reasoning effort mismatch/)
+})
+function fakeReviewer({ repliedEffort = "ultra", outcome = "completed", stopOnGoal, ready = true, previousThread, resumeError, latest, recovering, savedTurn, live } = {}) {
+    const calls = [], events = new Set(), checkpoints = []
+    let stop, closed = false
+    const open = () => ({
+        events, notify(name) { calls.push([name]) }, async close() { closed = true },
+        async request(name, params) {
+            calls.push([name, params])
+            if (name === "account/read") return { account: { type: "chatgpt" } }
+            if (name === "thread/resume") {
+                if (resumeError) throw new Error(resumeError)
+                return { thread: { id: previousThread, status: { type: live ? "active" : "idle" } }, model: "mock",
+                    reasoningEffort: repliedEffort, initialTurnsPage: { data: latest ? [latest] : [] } }
+            }
+            if (name === "thread/start") return { thread: { id: "reviewer-only" }, model: "mock", reasoningEffort: repliedEffort }
+            if (name === "turn/start") return { turn: { id: "test-turn" } }
+            if (name === "thread/goal/set" && params.status === "active") {
+                if (stopOnGoal) stop = stopOnGoal
+                else {
+                    for (const listener of events) listener("turn/completed", { threadId: params.threadId, turn: { id: "test-turn", status: outcome } })
+                    if (!ready) for (const listener of events) listener("thread/goal/updated", { threadId: params.threadId, goal: {status: "complete"} })
+                }
+            }
+            return { goal: { status: params?.status } }
+        }
+    })
+    return { calls, checkpoints, closed: () => closed, run: () => reviewRound({ effort: "ultra", work: "fixture/work", objective: "offline fixture",
+        previousThread, recovering, savedTurn, recoveryNote: recovering ? "Read PROGRESS.md" : undefined,
+        open, stopped: () => stop, checkpoint: v => checkpoints.push(v), hasResult: () => ready }) }
+}
+test("mock protocol pins Ultra for the thread and the turn and only completes after a validated report", async () => {
+    const r = fakeReviewer()
+    await r.run()
+    assert.equal(r.calls.find(([n]) => n === "thread/start")[1].config.model_reasoning_effort, "ultra")
+    assert.equal(r.calls.find(([n]) => n === "turn/start")[1].effort, "ultra")
+    assert.equal(r.checkpoints[0].effort, "ultra")
+    assert.deepEqual(r.calls.filter(([n]) => n === "thread/goal/set").map(([, p]) => p.status), ["active", "complete"])
+    assert.ok(r.closed())
+})
+test("a lower effort never starts the model turn; a failed or draft turn cannot publish", async () => {
+    const mismatch = fakeReviewer({ repliedEffort: "max" })
+    await assert.rejects(mismatch.run, /Reasoning effort mismatch/)
+    assert.ok(!mismatch.calls.some(([n]) => n === "turn/start"))
+    const failed = fakeReviewer({ outcome: "failed" })
+    await assert.rejects(failed.run, /failed/)
+    const draft = fakeReviewer({ ready: false })
+    await assert.rejects(draft.run, /without a finished report/)
+    assert.ok(draft.closed())
+})
+test("user stop interrupts only the mock reviewer; time limit does not claim a user pause", async () => {
+    for (const reason of ["stop requested", "time window ended"]) {
+        const r = fakeReviewer({ stopOnGoal: reason })
+        await assert.rejects(r.run, e => e.message === reason)
+        assert.ok(r.calls.some(([n, p]) => n === "turn/interrupt" && p.threadId === "reviewer-only"))
+        assert.equal(r.calls.some(([n, p]) => n === "thread/goal/set" && p.status === "paused"), reason === "stop requested")
+        assert.ok(r.closed())
+    }
+})
+
+test("restart defaults to the saved campaign and requires an explicit new window after expiry", () => {
+    const saved = { run: "old-round", mode: "once", until: new Date(5000).toISOString(), phase: "reviewing" }
+    assert.deepEqual(launchOptions("start", false, saved, 1000, 0), { mode: "once", deadline: 5000, run: "old-round" })
+    assert.equal(launchOptions("start", false, { ...saved, reason: "single round complete" }, 1000, 0).mode, "start")
+    assert.equal(launchOptions("resume", false, saved, 1000, 0).mode, "once")
+    assert.throws(() => launchOptions("start", false, saved, 5001, 0), /expired/)
+    assert.equal(launchOptions("start", false, saved, 5001, 6000).run, "old-round")
+    assert.equal(launchOptions("start", true, saved, 1000, 0).run, undefined)
+    saved.phase = "converged"
+    assert.throws(() => launchOptions("start", false, saved, 1000, 0), /--new/)
+    assert.equal(launchOptions("start", true, saved, 1000, 7000).deadline, 7000)
+    assert.throws(() => launchOptions("resume", false, undefined, 1000, 0), /No saved/)
+})
+
+function recoveryFixture(t) {
+    const root = fixture(t), repo = path.join(root, "upstream"), stateFile = path.join(root, "state", "cursor.json")
+    fs.mkdirSync(repo)
+    git(repo, "init", "-q")
+    function commit(value) {
+        fs.writeFileSync(path.join(repo, "tracked"), value)
+        git(repo, "add", "tracked")
+        repoCommit(repo, value)
+        return git(repo, "rev-parse", "HEAD")
+    }
+    fs.writeFileSync(path.join(root, "REVIEW.md"), "Offline fixture contract")
+    fs.writeFileSync(path.join(root, "EVIDENCE.md"), "Offline evidence protocol")
+    const project = { ...config, repo, roundMinutes: 5, lenses: ["one"], effort: "ultra" }
+    const deadline = Date.now() + 3600000, first = commit("baseline")
+    const cursor = () => fs.existsSync(stateFile) ? readJson(stateFile) : {}
+    const step = (review, notify = () => "notified") => runOne({ root, config: project, previous: cursor().run, deadline,
+        stopped: () => undefined, record: v => save(stateFile, v), review, notify })
+    return { root, first, cursor, commit, step }
+}
+function resultFor(opts, verdict = "findings") {
+    const meta = readJson(path.join(opts.work, "..", "run.json")), r = exampleResult(meta.commit)
+    r.verdict = verdict
+    if (verdict === "no-new") { r.findings = []; r.summary = "No new finding" }
+    writeFixtureEvidence(opts.work, meta.commit)
+    save(path.join(opts.work, "result.json"), r)
+}
+test("restart uses the same round, snapshot, chat and journal; subsequent rounds follow the canonical verdict", async t => {
+    const f = recoveryFixture(t)
+    let originalWork, originalId
+    await assert.rejects(f.step(async o => {
+        originalWork = o.work
+        originalId = f.cursor().run
+        o.checkpoint({ threadId: "chat-a", turnId: "last-turn", effort: "ultra", model: "mock" })
+        fs.writeFileSync(path.join(o.work, "PROGRESS.md"), "Seeds 1–50 done. Resume at 51.")
+        resultFor(o)
+        throw new Error("simulated outage before turn completion")
+    }), /outage/)
+    assert.equal(reportFiles(f.root).length, 0)
+    const newer = f.commit("new upstream")
+    const resumed = await f.step(async o => {
+        assert.equal(o.work, originalWork)
+        assert.equal(f.cursor().run, originalId)
+        assert.equal(o.previousThread, "chat-a")
+        assert.equal(o.savedTurn, "last-turn")
+        assert.ok(o.recovering)
+        assert.match(o.recoveryNote, /outage/)
+        assert.match(read(path.join(o.work, "PROGRESS.md")), /51/)
+        assert.equal(git(path.join(o.work, "..", "source"), "rev-parse", "HEAD"), f.first)
+        assert.ok(o.hasResult())
+    })
+    assert.deepEqual(resumed, { verdict: "findings", roundInChat: 1 })
+    const second = await f.step(async o => {
+        assert.notEqual(o.work, originalWork)
+        assert.equal(o.previousThread, "chat-a")
+        assert.ok(!o.recovering)
+        assert.equal(git(path.join(o.work, "..", "source"), "rev-parse", "HEAD"), newer)
+        o.checkpoint({ threadId: o.previousThread, effort: "ultra", model: "mock" })
+        resultFor(o) // Same mechanism as the published prior report.
+        assert.ok(o.hasResult())
+    })
+    assert.deepEqual(second, { verdict: "no-new", roundInChat: 2 })
+    const third = await f.step(async o => {
+        assert.equal(o.previousThread, undefined)
+        o.checkpoint({ threadId: "chat-b", effort: "ultra", model: "mock" })
+        resultFor(o, "no-new")
+        assert.ok(o.hasResult())
+    }, () => assert.fail("the terminal alert covers the final report"))
+    assert.deepEqual(third, { verdict: "no-new", roundInChat: 1 })
+    assert.deepEqual(nextRound(f.root, f.cursor().run), { concluded: true })
+    assert.equal(reportFiles(f.root).length, 3)
+})
+test("recovery publishes an accepted round once and finishes its handoff without paying for another model turn", async t => {
+    const f = recoveryFixture(t)
+    await assert.rejects(f.step(o => {
+        o.checkpoint({ threadId: "accepted", effort: "ultra", model: "mock" })
+        resultFor(o)
+        assert.ok(o.hasResult())
+        throw new Error("lost power after validation")
+    }), /lost power/)
+    assert.equal(reportFiles(f.root).length, 0)
+    const noReview = () => assert.fail("must preserve the accepted turn")
+    await assert.rejects(f.step(noReview, () => { throw new Error("lost power in handoff") }), /handoff/)
+    const files = reportFiles(f.root)
+    assert.equal(files.length, 1)
+    const original = read(files[0]), id = f.cursor().run
+    fs.appendFileSync(path.join(f.root, "FINDINGS.md"), "| `share-one-decision` | implemented at commit | reviewer |\n")
+    const archived = archive(f.root, path.basename(files[0]), "handled while the controller was offline")
+    const pass = await f.step(noReview, () => assert.fail("archived reports are already handled"))
+    assert.deepEqual(pass, { verdict: "findings", roundInChat: 1 })
+    assert.equal(read(archived), original)
+    assert.deepEqual(reportFiles(f.root), [])
+    assert.deepEqual(nextRound(f.root, id), { roundInChat: 2, carryThread: "accepted" })
+})
+test("error and first-round stop alerts are durable even when supervisor wake fails; an unclean exit is visible", t => {
+    const root = fixture(t), file = path.join(root, "state", "last-alert.json")
+    for (const [phase, reason] of [["failed", "transport unavailable"], ["converged", firstClean]]) {
+        const receipt = terminalAlert(root, config, { phase, reason, run: "run-1" }, (_, message) => {
+            assert.equal(readJson(file).delivery, "Pending")
+            assert.ok(message.includes(reason))
+            assert.match(message, /run-1/)
+            throw new Error("offline")
+        })
+        assert.match(receipt, /offline/)
+        assert.equal(readJson(file).reason, reason)
+        assert.equal(readJson(file).phase, phase)
+    }
+    assert.match(stateLabel(false, {phase: "reviewing"}), /Interrupted/)
+    assert.match(stateLabel(false, {phase: "failed"}), /error/)
+    assert.match(stateLabel(false, {phase: "converged"}), /first-round/)
+    assert.equal(stateLabel(false, undefined), "Stopped")
+})
+test("native resume uses the saved reviewer, pins Ultra and reuses acknowledged or live turns", async () => {
+    const resumed = fakeReviewer({ previousThread: "saved", savedTurn: "t", recovering: true })
+    await resumed.run()
+    assert.ok(!resumed.calls.some(([n]) => n === "thread/start"))
+    const request = resumed.calls.find(([n]) => n === "thread/resume")[1]
+    assert.equal(request.threadId, "saved")
+    assert.equal(request.config.model_reasoning_effort, "ultra")
+    const turn = resumed.calls.find(([n]) => n === "turn/start")[1]
+    assert.equal(turn.cwd, "fixture/work")
+    assert.match(turn.input[0].text, /PROGRESS/)
+    for (const [status, live] of [["completed", false], ["inProgress", true]]) {
+        const saved = fakeReviewer({ previousThread: "saved", savedTurn: "t", recovering: true, latest: { id: "t", status }, live })
+        await saved.run()
+        assert.ok(!saved.calls.some(([n]) => n === "turn/start"))
+    }
+})
+test("only a missing stored thread falls back to a new chat using the saved work directory", async () => {
+    const disappeared = fakeReviewer({ previousThread: "lost", savedTurn: "t", recovering: true, resumeError: "no rollout found for thread id lost" })
+    await disappeared.run()
+    assert.ok(disappeared.calls.some(([n]) => n === "thread/start"))
+    assert.equal(disappeared.checkpoints[0].roundInChat, 1)
+    assert.equal(disappeared.checkpoints[0].replacedThread, "lost")
+    const bad = fakeReviewer({ previousThread: "saved", resumeError: "authentication required" })
+    await assert.rejects(bad.run, /authentication/)
+    assert.ok(!bad.calls.some(([n]) => n === "thread/start"))
+})
+
+test("public commands recover an abrupt controller exit and deliver first-round and error alerts in a disposable copy", { timeout: 35000 }, async t => {
+    const f = recoveryFixture(t), root = f.root, script = path.join(root, "audit.mjs")
+    for (const name of ["audit.mjs", "reports.mjs", "evidence.mjs"]) fs.copyFileSync(fileURLToPath(new URL(name, import.meta.url)), path.join(root, name))
+    save(path.join(root, "settings.json"), { ...config, repo: path.join(root, "upstream"), codex: process.execPath,
+        supervisor: "offline-test", effort: "ultra", roundMinutes: 5, lenses: ["one"] })
+    save(path.join(root, "template.json"), exampleResult())
+    save(path.join(root, "artifacts.json"), fixtureEvidence(sha))
+    // Only the fake reviewer and a local receipt writer run in this copy.
+    fs.writeFileSync(path.join(root, "queue"), "require('node:fs').appendFileSync('mock-messages.jsonl', JSON.stringify(process.argv.slice(2)) + '\\n')")
+    fs.writeFileSync(path.join(root, "reviewer.mjs"), [
+        "import fs from 'node:fs'", "import path from 'node:path'", "import {fileURLToPath} from 'node:url'",
+        "const root = path.dirname(fileURLToPath(import.meta.url))",
+        "export async function reviewRound(o) {",
+        " const state = path.join(root, 'outage'), journal = path.join(o.work, 'PROGRESS.md')",
+        " if (fs.existsSync(path.join(root, 'force-error'))) throw new Error('authentication failure from offline fixture')",
+        " if (!fs.existsSync(state)) {",
+        "   o.checkpoint({threadId:'survivor', turnId:'turn-1', phase:'reviewing', effort:'ultra', model:'mock'})",
+        "   fs.writeFileSync(journal, 'Continue at seed 51.'); fs.writeFileSync(state, o.work); process.exit(73)",
+        " }",
+        " if (!o.recovering || o.previousThread !== 'survivor' || fs.readFileSync(state, 'utf8') !== o.work || !fs.readFileSync(journal, 'utf8').includes('51')) throw new Error('lost the recovery checkpoint')",
+        " const r = JSON.parse(fs.readFileSync(path.join(root, 'template.json')))",
+        " r.commit = JSON.parse(fs.readFileSync(path.join(o.work, '..', 'run.json'))).commit; r.verdict = 'no-new'; r.findings = [];",
+        " for (const [name, contents] of Object.entries(JSON.parse(fs.readFileSync(path.join(root, 'artifacts.json'))))) fs.writeFileSync(path.join(o.work,name), contents.replaceAll('a'.repeat(40),r.commit));",
+        " fs.writeFileSync(path.join(o.work, 'result.json'), JSON.stringify(r));",
+        " if (!o.hasResult()) throw new Error('missing validation')",
+        "}"
+    ].join("\n"))
+    function command(...args) {
+        const r = spawnSync(process.execPath, [script, ...args], { cwd: root, windowsHide: true, encoding: "utf8", timeout: 13000 })
+        if (r.error) throw r.error
+        return { code: r.status, text: r.stdout + r.stderr }
+    }
+    function ok(...args) {
+        const r = command(...args)
+        assert.equal(r.code, 0, r.text)
+        return r.text
+    }
+    async function waitStatus(label) {
+        const end = Date.now() + 9000
+        let s
+        do {
+            s = ok("status")
+            if (s.startsWith(label)) return s
+            await new Promise(done => setTimeout(done, 100))
+        } while (Date.now() < end)
+        assert.fail("Expected " + label + ", got " + s)
+    }
+    try {
+        ok("start", "--hours", "0.03")
+        await waitStatus("Interrupted")
+        const old = readJson(path.join(root, "state", "controller.json"))
+        assert.equal(old.phase, "reviewing")
+        assert.ok(!fs.existsSync(path.join(root, "state", "last-alert.json")))
+        f.commit("committed during outage")
+        ok("start")
+        const done = await waitStatus("Stopped after a first-round")
+        assert.ok(done.includes(firstClean))
+        const state = readJson(path.join(root, "state", "controller.json"))
+        assert.equal(state.run, old.run)
+        assert.equal(state.commit, f.first)
+        assert.equal(state.until, old.until)
+        assert.equal(reportFiles(root).length, 1)
+        assert.match(read(reportFiles(root)[0]), /campaign's stop condition/)
+        assert.match(ok("check", old.run), /Evidence checks passed/)
+        assert.equal(readJson(path.join(root, "state", "last-alert.json")).phase, "converged")
+        assert.match(command("start").text, /--new/)
+        fs.writeFileSync(path.join(root, "force-error"), "yes")
+        ok("start", "--new", "--hours", "0.03")
+        const failed = await waitStatus("Stopped on error")
+        assert.match(failed, /authentication failure from offline fixture/)
+        const alert = readJson(path.join(root, "state", "last-alert.json"))
+        assert.notEqual(alert.run, old.run)
+        assert.equal(alert.phase, "failed")
+        const messages = read(path.join(root, "mock-messages.jsonl")).trim().split("\n")
+        assert.equal(messages.length, 2)
+        assert.ok(messages[0].includes(firstClean))
+        assert.match(messages[1], /authentication failure from offline fixture/)
+    } finally { ok("stop") }
+})
