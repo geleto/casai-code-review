@@ -26,16 +26,19 @@ The controller starts only on explicit instruction. There is no login task, time
 | Explicitly start a new campaign with a new reviewer | `node audit.mjs start --new --hours 4` |
 | End at a specific quota reset | `node audit.mjs start --until <ISO-timestamp-with-timezone>` |
 | Do one round and stop | `node audit.mjs once` |
-| Stop the active round and all restarts | `node audit.mjs stop` |
+| Finish the current round, publish its report and stop | `node audit.mjs stop` |
+| Interrupt immediately and keep the checkpoint | `node audit.mjs abort` |
 | Archive an adjudicated report | `node audit.mjs finish <filename.md> "<disposition and relevant commit or check>"` |
 
-Plain-language instructions such as “resume the Array audit”, “start a new Array audit for four hours” and “stop the Array audit” work when you include this file. The first launch and an explicit `--new` campaign default to 16 hours. A resumed campaign keeps its recorded deadline unless the owner supplies a new window. Use `--until` with a timezone near a quota reset. A stop request interrupts the active reviewer and preserves saved work. One controller holds the local lock.
+The first launch and an explicit `--new` campaign default to 16 hours. A resumed campaign keeps its recorded deadline unless you supply a new window. Use `--until` with a timezone near a quota reset. One controller holds the local lock.
+
+`stop` returns as soon as it records the request. Check `status` while the reviewer finishes. The request survives reconnection and restart. Use `abort` for an immediate interruption and `resume` to continue saved work.
 
 ## Errors and recovery
 
 `status` checks the controller's live lock and its durable record in `state/controller.json`. An operational failure shows **Stopped on error** with its reason. A missing process whose last recorded phase was active shows **Interrupted**. The controller tries to notify the configured chat on a terminal error and when a reviewer completes its first round with no new important findings. `state/last-alert.json` records the reason, run ID, time and queue receipt. A hard shutdown can occur before an alert is sent. The status command still detects the interrupted checkpoint after reboot.
 
-If the laptop loses coverage, leave the controller running. Codex first tries to reconnect its stream. If the controller needs to reconnect, `status` shows **Waiting to reconnect**, the last error, the next attempt and the original deadline. It retries after 5 seconds and doubles the interval up to one minute, in both repeating and single-round reviews. A stop request or an expired deadline ends the wait. The signed-in account, quota and reasoning-effort checks still apply.
+If the laptop loses coverage, leave the controller running. Codex first tries to reconnect its stream. If the controller needs to reconnect, `status` shows **Waiting to reconnect**, the last error, the next attempt and the original deadline. It retries after 5 seconds and doubles the interval up to one minute, in both repeating and single-round reviews. An abort or an expired deadline ends the wait. The signed-in account, quota and reasoning-effort checks still apply.
 
 On reconnection the controller reopens the saved thread, commit and work folder. It rejoins a live turn, checks a completed turn’s report, or continues an interrupted turn from the progress notes. If the computer slept past the deadline or restarted, use `node audit.mjs resume --hours 2` to give the saved work another two hours. Local reports and status remain available if a chat notification fails.
 

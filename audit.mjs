@@ -11,7 +11,8 @@ import { archive, checkSource, classifyFindings, dependencies, freeze, inventory
 import { reviewRound } from "./reviewer.mjs"
 
 const script = fileURLToPath(import.meta.url), home = path.dirname(script)
-const state = path.join(home, "state"), stopFile = path.join(state, "stop.json"), controller = path.join(state, "controller.json")
+// Older controllers also read stop.json as an immediate interruption.
+const state = path.join(home, "state"), abortFile = path.join(state, "stop.json"), controller = path.join(state, "controller.json")
 const key = "codex-review-" + digest(home).slice(0, 16)
 const endpoint = process.platform === "win32" ? "\\\\.\\pipe\\" + key : path.join(os.tmpdir(), key + ".sock")
 const delay = ms => new Promise(done => setTimeout(done, ms))
@@ -19,8 +20,11 @@ const iso = () => new Date().toISOString()
 const settings = () => readJson(path.join(home, "settings.json"))
 const maybeJson = f => { const v = maybe(f); return v && JSON.parse(v) }
 export const firstClean = "No new important findings in this reviewer's first round"
-export function stopReason(requested, deadline, stopAt, now = Date.now()) {
-    if (stopAt >= requested) return "stop requested"
+const roundStop = "stopped before the next round"
+const roundStopFile = id => path.join(state, id + ".stop-after-round.json")
+const finishingRound = info => info?.campaignId && fs.existsSync(roundStopFile(info.campaignId))
+export function stopReason(requested, deadline, abortAt, now = Date.now()) {
+    if (abortAt >= requested) return "abort requested"
     if (now >= deadline) return "time window ended"
 }
 export function endTime(args, now = Date.now()) {
@@ -62,6 +66,7 @@ async function status() {
     if (info) {
         console.log("Last checkpoint", info.phase, "|", info.updated ?? info.ended ?? info.started, "|", info.reason ?? info.lastError ?? "")
         if (running && info.retryAt) console.log("Next attempt", info.retryAt, "| Deadline", info.until)
+        if (running && finishingRound(info)) console.log("Will stop before starting another round.")
         if (info.run) console.log("Round", path.join(home, "runs", info.run), "| Commit", info.commit ?? "being selected")
         if (info.run && !running && info.phase !== "converged") console.log("Continue saved work with: node audit.mjs start")
     }
@@ -153,10 +158,13 @@ function inspectRound(root, work, meta, config) {
     return { result, classification: classifyFindings(root, result, meta, config) }
 }
 
-export async function runOne({ root, config, previous, onceRun, deadline, stopped, record, review = reviewRound, notify = notifyInbox }) {
+export async function runOne({ root, config, previous, onceRun, deadline, stopped, stopAfterRound, record, review = reviewRound, notify = notifyInbox }) {
     const next = nextRound(root, previous, onceRun)
     if (next.finished) return next.finished
     if (next.concluded) return { verdict: "no-new", roundInChat: 1 }
+    // A graceful stop permits retries and handoff of the current round. Check
+    // at the single point where a new round would otherwise be admitted.
+    if (!next.resume && stopAfterRound?.()) return { stopReason: roundStop }
     const prior = next.resume
     const id = prior?.id ?? (iso().replace(/[-:.]/g, "") + "-" + randomUUID().slice(0, 8))
     const run = path.join(root, "runs", id), work = path.join(run, "work"), source = path.join(run, "source")
@@ -255,6 +263,7 @@ export async function campaign(mode, stopped, review, onRetry) {
         if (before) return before
         try {
             const pass = await review()
+            if (pass.stopReason) return pass.stopReason
             if (pass.verdict === "no-new" && pass.roundInChat === 1) return firstClean
             failures = 0
             reconnectDelay = 5000
@@ -294,7 +303,10 @@ async function run(action, requested, specifiedDeadline, fresh) {
     try {
         const prior = fresh ? undefined : maybeJson(controller)
         const { mode, deadline, run: priorRun } = launchOptions(action, fresh, prior, requested, specifiedDeadline)
-        const meta = { started: iso(), until: new Date(deadline).toISOString(), mode, run: priorRun, commit: priorRun ? prior.commit : undefined }
+        // Keep the requested boundary through a restart until it has been honored.
+        const continueCampaign = prior && prior.reason !== roundStop && prior.reason !== "single round complete"
+        const campaignId = (continueCampaign && prior.campaignId) || randomUUID()
+        const meta = { started: iso(), until: new Date(deadline).toISOString(), campaignId, mode, run: priorRun, commit: priorRun ? prior.commit : undefined }
         // A completed handoff may precede the controller's terminal checkpoint.
         // Preserve which round consumed a single-round request across restarts.
         if (mode === "once") meta.onceRun = prior?.mode === "once" && prior.reason !== "single round complete"
@@ -304,12 +316,13 @@ async function run(action, requested, specifiedDeadline, fresh) {
             Object.assign(meta, fields, { updated: iso() })
             save(controller, meta)
         }
-        const stopped = () => stopReason(requested, deadline, maybeJson(stopFile)?.at)
+        const stopped = () => stopReason(requested, deadline, maybeJson(abortFile)?.at)
         record({ phase: "running" })
         process.send?.({ ok: true, until: meta.until })
         let phase, reason
         try {
-            reason = await campaign(mode, stopped, () => runOne({ root: home, config, previous: meta.run, onceRun: meta.onceRun, stopped, record, deadline }), async (error, wait) => {
+            reason = await campaign(mode, stopped, () => runOne({ root: home, config, previous: meta.run, onceRun: meta.onceRun,
+                stopAfterRound: () => finishingRound(meta), stopped, record, deadline }), async (error, wait) => {
                 const retryAt = Math.min(Date.now() + wait, deadline)
                 record({ phase: error.retryable ? "reconnecting" : "retrying", lastError: error.message, retryAt: new Date(retryAt).toISOString() })
                 while (Date.now() < retryAt && !stopped()) await delay(Math.min(500, retryAt - Date.now()))
@@ -380,16 +393,26 @@ export async function main(args) {
         return
     }
     if (["start", "once", "resume"].includes(action)) return start(action, rest)
-    if (action === "stop") {
-        save(stopFile, { at: Date.now() })
+    if (action === "stop" || action === "abort") {
+        if (rest.length) throw new Error("Use stop to finish the current round or abort to interrupt it now.")
+        if (action === "stop") {
+            if (!await active()) { console.log("Already stopped."); return }
+            const info = maybeJson(controller)
+            if (!info?.campaignId) throw new Error("This running controller predates graceful stop. Use abort to interrupt it.")
+            if (["stopped", "converged", "failed"].includes(info.phase)) { console.log("Already stopped."); return }
+            save(roundStopFile(info.campaignId), { at: iso() })
+            console.log("Will stop before starting another round. The current round can finish and publish its report.")
+            return
+        }
+        save(abortFile, { at: Date.now() })
         for (let i = 0; i < 20 && await active(); i++) await delay(500)
-        console.log(await active() ? "Stop requested. The controller is closing its current operation." : "Stopped.")
+        console.log(await active() ? "Abort requested. The controller is closing its current operation." : "Stopped.")
         return
     }
     if (action === "finish") { console.log(archive(home, rest[0], rest.slice(1).join(" "))); return }
     if (action === "_run" && process.send && ["start", "once", "resume"].includes(rest[0]))
         return run(rest[0], Number(rest[1]), Number(rest[2]), rest[3] === "new")
-    throw new Error("Commands: init CHECKOUT | status | findings | check RUN-ID | start [--new] [--hours N | --until ISO] | resume | once | stop | finish REPORT.md DISPOSITION")
+    throw new Error("Commands: init CHECKOUT | status | findings | check RUN-ID | start [--new] [--hours N | --until ISO] | resume | once | stop | abort | finish REPORT.md DISPOSITION")
 }
 if (process.argv[1] && !path.relative(path.resolve(process.argv[1]), script)) main(process.argv.slice(2)).catch(e => {
     const message = e.code === "EADDRINUSE" ? "A review controller is already running." : e.message

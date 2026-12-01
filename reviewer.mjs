@@ -294,7 +294,7 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
     } finally {
         if (threadId) {
             try {
-                if (!completed && goal === "active" && stopped() === "stop requested")
+                if (!completed && goal === "active" && stopped() === "abort requested")
                     await rpc.request("thread/goal/set", { threadId, status: "paused", origin: "user" }, 3000)
             } catch { /* Closing our private server also ends this run. */ }
             if (!completed && turnId && !lastTurn && (!failure?.retryable || stopped())) {

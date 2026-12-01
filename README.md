@@ -14,7 +14,8 @@ For terminal setup, clone this tool beside your project and run `node audit.mjs 
 | --- | --- | --- |
 | Start | “Review my project for two hours.” | `node audit.mjs start --hours 2` |
 | Check progress | “What is the reviewer working on?” | `node audit.mjs status` |
-| Stop | “Stop the review and save my place.” | `node audit.mjs stop` |
+| Finish this round and stop | “Publish the current round’s report, then stop.” | `node audit.mjs stop` |
+| Interrupt now | “Abort the review and save my place.” | `node audit.mjs abort` |
 | Resume | “Continue the saved review for two more hours.” | `node audit.mjs resume --hours 2` |
 | See findings | “What has been found or fixed?” | `node audit.mjs findings` |
 
