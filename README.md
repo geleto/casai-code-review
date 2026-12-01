@@ -1,56 +1,44 @@
 # Cascada Code Review
 
+Cascada Code Review runs a background Codex agent that looks for important bugs and tests ways to improve or simplify your code. It reviews a copy of your Git project and leaves reports with checks you can rerun. You or another agent can verify the findings and apply fixes.
+
+## Start using it
+
+You’ll need Git, Node.js 24 and a signed-in Codex CLI that supports thread goals and `ultra` reasoning. In a local Codex chat with terminal access, paste this request with your project path.
+
+> Clone `https://github.com/geleto/cascada-code-review` beside my project at `<project-path>`. Read `START-HERE.md` in the review folder, initialize the tool for my project, and show me its status.
+
+For terminal setup, clone this tool beside your project and run `node audit.mjs init "../your-project"` from the clone. Setup leaves the reviewer stopped.
+
+| What you want | Ask your Codex chat | Terminal command |
+| --- | --- | --- |
+| Start | “Review my project for two hours.” | `node audit.mjs start --hours 2` |
+| Check progress | “What is the reviewer working on?” | `node audit.mjs status` |
+| Stop | “Stop the review and save my place.” | `node audit.mjs stop` |
+| Resume | “Continue the saved review for two more hours.” | `node audit.mjs resume --hours 2` |
+| See findings | “What has been found or fixed?” | `node audit.mjs findings` |
+
+If Wi-Fi drops, leave the controller running. It retries automatically within your time window. After a reboot, use `resume`.
+
+## Check progress and use the results
+
+- `status` shows the current round, any stop reason and which reports are ready. Open that round’s `work/PROGRESS.md` for its latest check.
+- Open a completed report in `reports/`. For a bug, run its replay command. For a simplification, inspect the tested patch and results.
+- To delegate, ask a Codex chat to read `<review-folder>/START-HERE.md`, verify the pending reports and fix confirmed issues.
+- Record decisions in `FINDINGS.md`, then use `finish` to archive the report in `reports/finished/`. [Report handling](START-HERE.md#handling-a-completed-report)
+
 ## How rounds and reviewers work
 
-- A background Codex agent looks for important bugs and tests ways to improve or simplify your code.
-- Each round reviews a read-only copy of the latest local Git commit.
-- The reviewer checks pending and past reports to avoid repeating known findings.
-- Completed reports go in `reports/` with checks you can rerun.
-- The reviewer can refine its testing strategy for later rounds.
+- Each new round reviews a read-only snapshot of the latest local commit.
+- The reviewer checks earlier reports and reuses evidence that still applies.
+- Only completed reports enter the inbox.
+- The reviewer can refine its testing strategy between rounds.
 - A new important finding keeps the same reviewer for another round.
 - A later round with no new important findings starts a new reviewer.
 - If any reviewer’s first round has no new important findings, the review stops.
 
-## Your first review from a Codex chat
-
-1. Use Git, Node.js 24 and a signed-in Codex CLI that supports thread goals and `ultra` reasoning.
-2. Open a local Codex chat with terminal access and paste this request with your project path.
-
-> Clone `https://github.com/geleto/cascada-code-review` next to my project at `<project-path>`. Read `START-HERE.md` in the review folder, initialize the tool for my project, and show me its status.
-
-| Ask your chat | Command it runs in the review folder |
-| --- | --- |
-| “Start a two-hour review.” | `node audit.mjs start --hours 2` |
-| “Show review status.” | `node audit.mjs status` |
-| “Stop the review and save my place.” | `node audit.mjs stop` |
-| “Resume for two more hours.” | `node audit.mjs resume --hours 2` |
-
-## Check progress
-
-- `runs/<id>/work/PROGRESS.md` shows the current round’s last result and next check.
-- You or another agent can verify findings, apply fixes and archive handled reports in `reports/finished/`. [Report handling](START-HERE.md#handling-a-completed-report)
-- `FINDINGS.md` tracks reported issues and fixes across reviewers.
-- `status` shows why the review stopped. After a restart, `resume` continues from the saved checkpoint. [Recovery](START-HERE.md#errors-and-recovery)
-- For optional alerts, set `supervisor` in `settings.json` to the receiving chat’s thread ID.
-
 ## Use it for another review task
 
-- The starter profile tests asynchronous collections with ready, delayed and failed inputs.
-- For another project, run `node audit.mjs init "../target-project"` in a separate clone of this tool.
-- Choose review areas and rotating questions in `settings.json`. [Starter settings](templates/settings.json)
-- Describe expected behavior in `REVIEW.md` and experiments in `STRATEGY.md`. [Review instructions](templates/REVIEW.md) · [Testing strategy](templates/STRATEGY.md)
+The starter profile tests asynchronous collections with ready, delayed and failed inputs. In a separate clone of this tool, run `node audit.mjs init "../target-project"`. Choose review areas in `settings.json`, describe expected behavior in `REVIEW.md`, and put suggested experiments in `STRATEGY.md`. [Starter settings](templates/settings.json) · [Review instructions](templates/REVIEW.md)
 
-## Terminal setup and settings
-
-From the directory containing your project, substitute its folder name for `project-to-review`.
-
-```powershell
-git clone https://github.com/geleto/cascada-code-review.git
-cd cascada-code-review
-node audit.mjs init "../project-to-review"
-node audit.mjs status
-```
-
-Local settings, reports and review history stay out of Git by default.
-
-[All commands](START-HERE.md#run-and-stop-controls) · [How to replay a check](EVIDENCE.md) · [BSD 2-Clause license](LICENSE)
+[All commands and recovery](START-HERE.md) · [Replay guide](EVIDENCE.md) · [BSD 2-Clause license](LICENSE)
