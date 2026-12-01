@@ -1,27 +1,48 @@
 # Cascada Code Review
 
-Run a review-only Codex agent against a private snapshot of a local Git checkout. Each new round takes the latest committed revision and produces a report with reproducible evidence for defects, simplifications and improvements. The supervisor verifies findings and makes fixes in the target project. The included review profile focuses on asynchronous collections.
+Use Cascada Code Review from a local Codex chat to start a separate, review-only agent in the background. Ask the chat to check what the reviewer has found, stop it, or resume it later. Each round looks for bugs and simplifications on a private snapshot of your project's latest local commit and saves reproducible findings to `reports/` in the review folder.
 
-## Set up a checkout
+**Any Codex chat can be the supervisor.** The supervisor is the chat you ask to read the reports and verify the findings. It needs access to the review folder. If you ask it to fix an issue, it also needs write access to the project being reviewed. A fresh chat can pick up the work from the saved reports and findings ledger.
 
-Use Node.js 24 and Git. Live reviews also require a signed-in Codex CLI whose app server supports thread goals and `ultra` reasoning. From this repository, initialize the local working files with the path to the Git checkout you want reviewed.
+## Your first review from a Codex chat
+
+You'll need Git, Node.js 24, and a signed-in Codex CLI whose app server supports thread goals and `ultra` reasoning. Open a Codex chat with terminal access on your computer. Replace `<project-path>` with the path to the local Git checkout you want reviewed, then paste this request.
+
+> Clone `https://github.com/geleto/cascada-code-review` next to my project at `<project-path>`. Read `START-HERE.md` in the review folder, initialize the tool for my project, and show me its status.
+
+Setup leaves the reviewer stopped. The starter profile focuses on asynchronous collections. For a different project, ask the chat to tailor the local review prompts and coverage areas before the first round.
+
+| What to say in chat | What the chat runs from the review folder |
+| --- | --- |
+| “Start reviewing my project for up to two hours.” | `node audit.mjs start --hours 2` |
+| “Is the review running? What has it found so far?” | `node audit.mjs status`, then read the current progress note and any completed reports. |
+| “Stop the review and save my place.” | `node audit.mjs stop` |
+| “Resume the saved review for up to two more hours.” | `node audit.mjs resume --hours 2` |
+
+When you're ready to act on the findings, you can give the same chat or a new one this request. Replace `<review-folder>` with the path to your `cascada-code-review` checkout.
+
+> Read `<review-folder>/START-HERE.md` and the pending reports. Verify each finding against my project, fix the issues with clear solutions, and bring any design decisions to me. Record the outcomes and archive each report when handled.
+
+If your Codex CLI supports queue notifications, you can receive automatic alerts in a particular chat by putting its thread ID in the local `supervisor` setting before starting the review. Any chat with access to the review folder can check the inbox manually.
+
+## Terminal setup and settings
+
+You can also set up the tool directly. From the directory containing the project you want reviewed, run the following commands, substituting its folder name for `project-to-review`.
 
 ```powershell
+git clone https://github.com/geleto/cascada-code-review.git
+cd cascada-code-review
 node audit.mjs init "../project-to-review"
 node audit.mjs status
 ```
 
-Edit `settings.json` to set the project name, Codex executable and coverage areas. An optional `supervisor` thread ID enables local Codex queue notifications when the installed CLI supports them. Adapt the local `REVIEW.md` and `STRATEGY.md` to the target's contracts. Initialization preserves existing settings and audit history. The tool starts a reviewer only on an explicit start command.
+Edit `settings.json` to set the project name, Codex executable and coverage areas. The review instructions live in `REVIEW.md` and `STRATEGY.md`. Initialization preserves existing settings and audit history.
 
 Git tracks the controller, tests, guides and starter templates. Each checkout keeps its live settings, tailored prompts, ledger, source snapshots, reports, evidence and logs private by default. The offline controller tests run with `node --test audit.test.mjs`.
 
 ## Check progress
 
-From the review checkout, run the read-only status command. It shows whether the loop is running, its last checkpoint or stop reason, delivery of the latest supervisor alert, and any reports waiting for review.
-
-```powershell
-node audit.mjs status
-```
+The read-only status command shows whether the loop is running, its last checkpoint or stop reason, the latest supervisor alert, and any reports waiting for review.
 
 | To see | Where to look |
 | --- | --- |
@@ -29,27 +50,24 @@ node audit.mjs status
 | A completed round | Look in `reports/`. Once the supervisor has handled a report, the same filename moves to `reports/finished/`. |
 | What was found and fixed | Read the local `FINDINGS.md` for the reporter, affected revision, fix status and verification. Imported reviews live under `sources/`. |
 
-The phase can stay at `reviewing` while experiments run. To ask another chat for an update, give it the path to this checkout and ask it to summarize the latest round.
+The phase can stay at `reviewing` while experiments run. The progress note in `runs/<id>/work/PROGRESS.md` records the last completed check.
 
-## Start or stop
+## Other commands
 
 Run these commands from the review checkout.
 
 | Action | Command |
 | --- | --- |
-| Start or continue saved work after an interruption | `node audit.mjs start` |
-| Continue the saved campaign with its original single-round or repeating mode | `node audit.mjs resume` |
-| Continue the same work with a new four-hour window | `node audit.mjs start --hours 4` |
+| Continue saved work with its existing deadline | `node audit.mjs resume` |
 | Begin a fresh campaign, keeping previous reports and findings | `node audit.mjs start --new --hours 4` |
 | Review one round and stop | `node audit.mjs once` |
-| Stop the current round and further rounds | `node audit.mjs stop` |
 | List recorded findings and newly published ones awaiting triage | `node audit.mjs findings` |
 
 ## Why the loop stopped
 
 - **An error.** The controller saves the reason, run ID and alert delivery receipt under `state/` and tries to notify the supervising chat. Use `status` for the local answer if the chat is asleep. A transient failure during a repeating campaign gets one retry from the same checkpoint.
 - **A computer restart or abrupt exit.** Windows waits for you to restart the audit. Ask the supervisor to “resume the Array audit,” or use `start`. With no running controller, `status` labels an unfinished checkpoint `Interrupted`. The reviewer continues its saved chat, commit, probes and journal. A probe in flight when the machine stopped may need to run again. If the old deadline has passed, give a new window with `--hours` or `--until`.
-- **A new chat found nothing on its first round.** The campaign stops, saves the completed report and alerts the supervisor. During a repeating campaign, a chat that finds a new defect, simplification or improvement keeps going. Its first later round with no new findings hands off to one fresh chat. This also means that an empty first round in the very first chat stops the campaign. Use `start --new` when you explicitly want to begin another campaign.
+- **A reviewer chat found nothing new in its first round.** The campaign saves the completed report, stops, and alerts the configured supervisor. During a repeating campaign, a reviewer chat that finds a new defect, simplification or improvement keeps going. Its first later round with no new findings hands off to a fresh reviewer chat. Use `start --new` when you want to begin another campaign.
 
 Each required coverage area needs an observed checkpoint or an applicable prior result. A missing check keeps the round open. A previously fixed bug that passes its witness at the fixing commit and fails it at a later commit reopens its original ledger entry and counts as a finding. A simplification report includes the actual deletion patch and its before-and-after controls.
 
