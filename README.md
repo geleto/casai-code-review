@@ -37,8 +37,6 @@ The controller checks for duplicate findings before deciding what happens next i
 
 For example, reviewer A finds a bug in round one and only a wording nit in round two. Reviewer B then takes its first round and finds only another nit. The campaign ends after those three rounds. `once` ends after one completed round. An explicit stop or deadline can interrupt a round earlier.
 
-**Importance depends on the demonstrated consequence.** A wrong result, a reader that stays blocked after its inputs are ready, or a measured work-bound violation can each justify another round. So can a tested simplification that removes a recurring source of errors. Cosmetic wording and a tiny cleanup with no material effect can be noted briefly in the current report. Any number of minor findings still counts as **no new important findings** for deciding whether to continue.
-
 ## Use it for another review task
 
 The supplied profile reviews asynchronous collection code. It runs the same operations with inputs ready, delayed or failed, then compares results, side effects, progress, memory ownership and work. It also tries proposed simplifications in a scratch copy. The controller handles snapshots, evidence, repeat findings and reviewer handoffs independently of that profile.
