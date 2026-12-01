@@ -1,8 +1,8 @@
 # Cascada Code Review
 
-Use Cascada Code Review from a local Codex chat to start a background **reviewer**. It looks for important bugs, improvements and simplifications on a private snapshot of your project's latest local commit. It writes reports and runnable checks to your local review folder. From your chat you can check progress, stop the reviewer, or resume it later.
+**You control the review from an ordinary local Codex chat.** Ask it to start a review, check progress, stop, or resume. A separate, read-only **reviewer** looks for important bugs, improvements and simplifications on a private snapshot of your project's latest local commit. It saves reports and runnable checks in your local review folder.
 
-**Any Codex chat can be the supervisor.** The supervisor is the chat you ask to read the reports and verify the findings. It needs access to the review folder. If you ask it to fix an issue, it also needs write access to the project being reviewed. The saved reports and findings ledger let you hand that role to another chat later.
+**You can verify findings and apply fixes yourself, ask the Codex agent in your chat to do both, or share the work.** For example, you can fix a bug and ask Codex to rerun the check that exposed it. Any local Codex chat with access to the review folder can pick up a saved report. To edit the code, it also needs write access to the target project.
 
 ## Your first review from a Codex chat
 
@@ -19,11 +19,11 @@ Setup leaves the reviewer stopped. The starter profile focuses on asynchronous c
 | “Stop the review and save my place.” | `node audit.mjs stop` |
 | “Resume the saved review for up to two more hours.” | `node audit.mjs resume --hours 2` |
 
-When you're ready to act on the findings, you can give the same chat or a new one this request. Replace `<review-folder>` with the path to your `cascada-code-review` checkout.
+To have Codex handle a report, give the same chat or another local chat this request. Replace `<review-folder>` with the path to your `cascada-code-review` checkout.
 
 > Read `<review-folder>/START-HERE.md` and the pending reports. Verify each finding against my project, fix the issues with clear solutions, and bring any design decisions to me. Record the outcomes and archive each report when handled.
 
-If your Codex CLI supports queue notifications, you can receive automatic alerts in a particular chat by putting its thread ID in the local `supervisor` setting before starting the review. Any chat with access to the review folder can check the inbox manually.
+The optional `supervisor` field in `settings.json` selects which chat receives alerts. If your Codex CLI supports queue notifications, enter that chat’s thread ID before starting the review. You can also leave it empty and check the local inbox yourself or ask Codex to check it.
 
 ## How rounds and reviewers work
 
@@ -68,12 +68,12 @@ Git tracks the controller, tests, guides and starter templates. Each checkout ke
 
 ## Check progress
 
-The read-only status command shows whether the loop is running, its last checkpoint or stop reason, the latest supervisor alert, and any reports waiting for review.
+The read-only status command shows whether the loop is running, its last checkpoint or stop reason, the latest notification, and any reports waiting for review.
 
 | To see | Where to look |
 | --- | --- |
 | The current round | Open the matching folder under `runs/`. Its `run.json` records the commit, phase, chat and round number. Read `work/PROGRESS.md` for the last saved result and next check. Probe scripts and results sit beside it. |
-| A completed round | Look in `reports/`. Once the supervisor has handled a report, the same filename moves to `reports/finished/`. |
+| A completed round | Look in `reports/`. After you or Codex record the outcome and archive a report, it moves to `reports/finished/` under the same filename. |
 | What was found and fixed | Read the local `FINDINGS.md` for the reporter, affected revision, fix status and verification. Imported reviews live under `sources/`. |
 
 The phase can stay at `reviewing` while experiments run. The progress note in `runs/<id>/work/PROGRESS.md` records the last completed check.
@@ -91,13 +91,13 @@ Run these commands from the review checkout.
 
 ## Errors and restarts
 
-- **An error.** The controller saves the reason, run ID and alert delivery receipt under `state/` and tries to notify the supervising chat. Use `status` for the local answer if the chat is asleep. A transient failure during a repeating campaign gets one retry from the same checkpoint.
-- **A computer restart or abrupt exit.** Windows waits for you to restart the audit. Ask the supervisor to “resume the Array audit,” or use `start`. With no running controller, `status` labels an unfinished checkpoint `Interrupted`. The reviewer continues its saved chat, commit, probes and journal. A probe in flight when the machine stopped may need to run again. If the old deadline has passed, give a new window with `--hours` or `--until`.
+- **An error.** The controller saves the reason, run ID and alert delivery receipt under `state/` and tries to notify the configured chat. Use `status` for the local answer if the chat is asleep. A transient failure during a repeating campaign gets one retry from the same checkpoint.
+- **A computer restart or abrupt exit.** Windows waits for you to restart the audit. Ask your Codex chat to “resume the review,” or use `start`. With no running controller, `status` labels an unfinished checkpoint `Interrupted`. The reviewer continues its saved thread, commit, probes and journal. A probe in flight when the machine stopped may need to run again. If the old deadline has passed, give a new window with `--hours` or `--until`.
 
 Each required coverage area needs an observed checkpoint or an applicable prior result. A missing check keeps the round incomplete. A previously fixed bug that passes its witness at the fixing commit and fails it at a later commit reopens its original ledger entry. A simplification report includes the actual deletion patch and its before-and-after controls.
 
 To verify a defect, copy its report’s replay command and supply the checkout you want to test. Exit code `0` means its expectations held, `1` means a measured expectation failed, and `2` means the probe could not complete. The witness and its expected result stay the same when comparing revisions. [Replay and evidence guide](EVIDENCE.md)
 
-The detailed guide covers frozen revisions, recovery, notifications, and supervisor handoff. [Full operator guide](START-HERE.md)
+The detailed guide covers frozen revisions, recovery, notifications and handling completed reports. [Full operator guide](START-HERE.md)
 
 Released under the BSD 2-Clause license. [License text](LICENSE)

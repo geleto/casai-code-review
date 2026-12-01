@@ -1,6 +1,6 @@
 # Findings and fixes
 
-The supervisor records defects, improvements and simplifications here. Give each independent cause one stable lower-case, hyphenated key. Preserve the original reporters and add corroborating reports to the same row. Record the first divergent observation, the opposite control and the portable witness.
+Use this ledger whether you handle a report yourself or ask Codex to handle it. Record defects, improvements and simplifications here. Give each independent cause one stable lower-case, hyphenated key. Preserve the original reporters and add corroborating reports to the same row. Record the first divergent observation, the opposite control and the portable witness.
 
 Use `reported`, `confirmed`, `reopened`, `needs decision` or `proposed` while work is open. Record a verified repair as `fixed in working tree` or `fixed at commit`. For a simplification use `implemented in working tree` or `implemented at commit` and record what was removed. Other resolved dispositions are `duplicate`, `dismissed` and `accepted limitation`.
 
