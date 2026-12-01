@@ -8,10 +8,22 @@ export const digest = value => createHash("sha256").update(value).digest("hex")
 export const read = file => fs.readFileSync(file, "utf8")
 export const readJson = file => JSON.parse(read(file))
 export function maybe(file) { try { return read(file) } catch (e) { if (e.code !== "ENOENT") throw e } }
+export function rename(source, dest) {
+    for (let wait = 10; ; wait *= 2) {
+        try { return fs.renameSync(source, dest) } catch (e) {
+            // A Windows reader can briefly hold the previous checkpoint open.
+            if (process.platform !== "win32" || !["EPERM", "EBUSY", "EACCES"].includes(e.code) || wait > 320) throw e
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
+        }
+    }
+}
 export function atomic(file, contents) {
     const temp = file + "." + randomUUID() + ".tmp"
     fs.writeFileSync(temp, contents, { flag: "wx", flush: true })
-    fs.renameSync(temp, file)
+    try { rename(temp, file) } catch (e) {
+        try { fs.unlinkSync(temp) } catch { /* Keep the original rename error. */ }
+        throw e
+    }
 }
 export const save = (file, value) => atomic(file, JSON.stringify(value, null, 2) + "\n")
 

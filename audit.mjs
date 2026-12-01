@@ -39,6 +39,20 @@ function active() {
         s.once("error", e => ["ENOENT", "ECONNREFUSED"].includes(e.code) ? resolve(false) : reject(e))
     })
 }
+async function listen(lock) {
+    const bind = () => new Promise((ok, fail) => { lock.once("error", fail); lock.listen(endpoint, ok) })
+    if (process.platform === "win32") return bind()
+    // Unix leaves a socket pathname after a crash. Serialize startup so two
+    // resumes cannot both remove it and unlink the other's newly bound socket.
+    const { DatabaseSync } = await import("node:sqlite")
+    const startup = new DatabaseSync(path.join(state, "startup.sqlite"), { timeout: 3000 })
+    try {
+        startup.exec("BEGIN IMMEDIATE")
+        if (await active()) throw Object.assign(new Error("A review controller is already running."), { code: "EADDRINUSE" })
+        if (fs.lstatSync(endpoint, { throwIfNoEntry: false })?.isSocket()) fs.unlinkSync(endpoint)
+        await bind()
+    } finally { startup.close() }
+}
 async function status() {
     const running = await active(), info = maybeJson(controller), config = settings()
     const inbox = reportFiles(home), finished = reportFiles(home, true)
@@ -47,15 +61,19 @@ async function status() {
     console.log(stateLabel(running, info), "| Next new round uses local HEAD", head)
     if (info) {
         console.log("Last checkpoint", info.phase, "|", info.updated ?? info.ended ?? info.started, "|", info.reason ?? info.lastError ?? "")
+        if (running && info.retryAt) console.log("Next attempt", info.retryAt, "| Deadline", info.until)
         if (info.run) console.log("Round", path.join(home, "runs", info.run), "| Commit", info.commit ?? "being selected")
         if (info.run && !running && info.phase !== "converged") console.log("Continue saved work with: node audit.mjs start")
     }
     const alert = maybeJson(path.join(state, "last-alert.json"))
     if (alert) console.log("Last supervisor alert", alert.at, "|", alert.reason, "|", alert.delivery)
+    const notice = maybeJson(path.join(state, "notification.json"))
+    if (notice && fs.existsSync(notice.file)) console.log("Inbox notification", notice.at, "|", notice.receipt)
     console.log(inbox.length, "pending reports |", finished.length, "finished reports")
     for (const file of inbox) console.log(file)
 }
 export function stateLabel(running, info) {
+    if (running && info?.phase === "reconnecting") return "Waiting to reconnect"
     if (running) return "Running"
     if (info?.phase === "failed") return "Stopped on error"
     if (info?.phase === "converged") return "Stopped after a first round with no new important findings"
@@ -118,13 +136,14 @@ function makeBrief(home, run, meta, deps, number, config) {
     return digest(strategy)
 }
 
-export function nextRound(root, priorId) {
+export function nextRound(root, priorId, onceRun) {
     if (!priorId) return { roundInChat: 1 }
     const prior = readJson(path.join(root, "runs", priorId, "run.json"))
     if (!prior.handoffComplete && !(prior.file && prior.receipt && prior.roundInChat === undefined)) return { resume: prior }
     const report = publishedReport(root, priorId)
     if (!report) throw new Error("Missing published report for " + priorId)
     const number = prior.roundInChat ?? 1
+    if (onceRun === priorId) return { finished: { verdict: report.verdict, roundInChat: number } }
     if (report.verdict === "findings") return { roundInChat: number + 1, carryThread: prior.threadId }
     return number === 1 ? { concluded: true } : { roundInChat: 1 }
 }
@@ -134,8 +153,9 @@ function inspectRound(root, work, meta, config) {
     return { result, classification: classifyFindings(root, result, meta, config) }
 }
 
-export async function runOne({ root, config, previous, deadline, stopped, record, review = reviewRound, notify = notifyInbox }) {
-    const next = nextRound(root, previous)
+export async function runOne({ root, config, previous, onceRun, deadline, stopped, record, review = reviewRound, notify = notifyInbox }) {
+    const next = nextRound(root, previous, onceRun)
+    if (next.finished) return next.finished
     if (next.concluded) return { verdict: "no-new", roundInChat: 1 }
     const prior = next.resume
     const id = prior?.id ?? (iso().replace(/[-:.]/g, "") + "-" + randomUUID().slice(0, 8))
@@ -147,7 +167,7 @@ export async function runOne({ root, config, previous, deadline, stopped, record
     const checkpoint = fields => {
         Object.assign(meta, fields)
         save(path.join(run, "run.json"), meta)
-        record({ run: id, phase: meta.phase, commit: meta.commit, roundInChat: meta.roundInChat })
+        record({ run: id, phase: meta.phase, commit: meta.commit, roundInChat: meta.roundInChat, lastError: null, retryAt: null })
     }
     const checkStop = () => { const reason = stopped(); if (reason) throw new Error(reason) }
     fs.mkdirSync(work, { recursive: true })
@@ -172,14 +192,17 @@ export async function runOne({ root, config, previous, deadline, stopped, record
             const journal = path.join(work, "PROGRESS.md")
             if (!fs.existsSync(journal)) fs.writeFileSync(journal, "# Reviewer progress\n\nRecord the last completed probe, evidence path, outstanding question and next command here.\n", { flag: "wx", flush: true })
             const resultFile = path.join(work, "result.json")
-            const accept = () => {
+            const acceptedDraft = () => fs.existsSync(resultFile) && meta.accepted === digest(read(resultFile))
+            const reopen = () => checkpoint({ accepted: null, goalPending: false, turnBase: undefined, turnId: null })
+            if (meta.accepted && !acceptedDraft()) reopen()
+            const accept = (goalPending = false) => {
                 if (!fs.existsSync(resultFile)) return false
                 inspectRound(root, work, meta, config)
                 checkSource(source, meta.commit)
-                checkpoint({ phase: "validated", accepted: digest(read(resultFile)) })
+                checkpoint({ phase: "validated", accepted: digest(read(resultFile)), goalPending })
                 return true
             }
-            if (!meta.accepted) {
+            if (!meta.accepted || meta.goalPending) {
                 const objective = "Complete one independent, review-only round of " + config.name + " on commit " + meta.commit +
                     " in working directory " + work + ". Use this round's files and frozen source. Read BRIEF.md, REVIEW.md, EVIDENCE.md, FINDINGS.md, STRATEGY.md and the current pending reports before choosing probes. " +
                     "Find important defects, simplifications and improvements. Trace root causes, test shared rules and examine a concrete simplification even when behavior is correct. Cover the fixed protocol and retain reproducible evidence. " +
@@ -190,16 +213,19 @@ export async function runOne({ root, config, previous, deadline, stopped, record
                     (meta.reason ?? "controller interruption") + ". Current allowed deadline: " + meta.until : undefined
                 checkStop()
                 await review({ binary: config.codex, effort: config.effort, work, log: path.join(run, "codex.log"), objective, stopped,
-                    previousThread: meta.threadId ?? meta.carryThread, savedTurn: meta.turnId, recovering: Boolean(prior && meta.threadId),
-                    recoveryNote, checkpoint, hasResult: accept })
+                    previousThread: meta.threadId ?? meta.carryThread, savedTurn: meta.turnId, turnBase: meta.turnBase, recovering: Boolean(prior && meta.threadId),
+                    finishOnly: Boolean(meta.accepted), recoveryNote, checkpoint, hasResult: accept })
             }
             checkStop()
-            if (!meta.accepted || meta.accepted !== digest(read(resultFile))) throw new Error("Report differs from its successful-turn checkpoint")
+            if (!meta.accepted || !acceptedDraft()) {
+                reopen()
+                throw new Error("Report differs from its successful-turn checkpoint")
+            }
             let inspected
             try {
                 inspected = inspectRound(root, work, meta, config)
             } catch (e) {
-                checkpoint({ accepted: null })
+                reopen()
                 throw e
             }
             checkSource(source, meta.commit)
@@ -223,7 +249,7 @@ export async function runOne({ root, config, previous, deadline, stopped, record
 }
 
 export async function campaign(mode, stopped, review, onRetry) {
-    let failures = 0
+    let failures = 0, reconnectDelay = 5000
     for (;;) {
         const before = stopped()
         if (before) return before
@@ -231,13 +257,19 @@ export async function campaign(mode, stopped, review, onRetry) {
             const pass = await review()
             if (pass.verdict === "no-new" && pass.roundInChat === 1) return firstClean
             failures = 0
+            reconnectDelay = 5000
             if (mode === "once") return stopped() || "single round complete"
         } catch (e) {
             const halt = stopped()
             if (halt) return halt
-            if (mode === "once" || /usageLimited|budgetLimited|usage limit|rate limit|requires the signed-in|authentication|reasoning effort mismatch/i.test(e.message) || ++failures >= 2)
-                throw e
-            await onRetry(e.message)
+            if (e.retryable === true) {
+                await onRetry(e, reconnectDelay)
+                reconnectDelay = Math.min(reconnectDelay * 2, 60000)
+            } else {
+                if (e.retryable === false || mode === "once" || /usageLimited|budgetLimited|usage limit|rate limit|requires the signed-in|authentication|reasoning effort mismatch/i.test(e.message) || ++failures >= 2)
+                    throw e
+                await onRetry(e, 5000)
+            }
         }
     }
 }
@@ -258,24 +290,33 @@ export function launchOptions(action, fresh, prior, requested, specifiedDeadline
 async function run(action, requested, specifiedDeadline, fresh) {
     const config = settings()
     const lock = net.createServer(socket => socket.end())
-    await new Promise((ok, fail) => { lock.once("error", fail); lock.listen(endpoint, ok) })
+    await listen(lock)
     try {
         const prior = fresh ? undefined : maybeJson(controller)
         const { mode, deadline, run: priorRun } = launchOptions(action, fresh, prior, requested, specifiedDeadline)
         const meta = { started: iso(), until: new Date(deadline).toISOString(), mode, run: priorRun, commit: priorRun ? prior.commit : undefined }
-        const record = fields => { Object.assign(meta, fields, { updated: iso() }); save(controller, meta) }
+        // A completed handoff may precede the controller's terminal checkpoint.
+        // Preserve which round consumed a single-round request across restarts.
+        if (mode === "once") meta.onceRun = prior?.mode === "once" && prior.reason !== "single round complete"
+            ? ("onceRun" in prior ? prior.onceRun : prior.phase === "running" ? null : priorRun) : null
+        const record = fields => {
+            if (mode === "once" && fields.run) meta.onceRun ??= fields.run
+            Object.assign(meta, fields, { updated: iso() })
+            save(controller, meta)
+        }
         const stopped = () => stopReason(requested, deadline, maybeJson(stopFile)?.at)
         record({ phase: "running" })
         process.send?.({ ok: true, until: meta.until })
         let phase, reason
         try {
-            reason = await campaign(mode, stopped, () => runOne({ root: home, config, previous: meta.run, stopped, record, deadline }), async lastError => {
-                record({ phase: "retrying", lastError })
-                for (let i = 0; i < 10 && !stopped(); i++) await delay(500)
+            reason = await campaign(mode, stopped, () => runOne({ root: home, config, previous: meta.run, onceRun: meta.onceRun, stopped, record, deadline }), async (error, wait) => {
+                const retryAt = Math.min(Date.now() + wait, deadline)
+                record({ phase: error.retryable ? "reconnecting" : "retrying", lastError: error.message, retryAt: new Date(retryAt).toISOString() })
+                while (Date.now() < retryAt && !stopped()) await delay(Math.min(500, retryAt - Date.now()))
             })
             phase = reason === firstClean ? "converged" : "stopped"
         } catch (e) { phase = "failed"; reason = e.message }
-        record({ phase, reason, ended: iso() })
+        record({ phase, reason, retryAt: null, ended: iso() })
         if (phase === "failed" || phase === "converged") terminalAlert(home, config, meta)
     } finally { await new Promise(done => lock.close(done)) }
 }

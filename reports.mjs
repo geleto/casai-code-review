@@ -2,7 +2,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { pathToFileURL } from "node:url"
-import { atomic, digest, evidence, git, loadCheck, maybe, named, read, readJson, requireClean, sameWitness, save, textField as string, unchangedInputs } from "./evidence.mjs"
+import { atomic, digest, evidence, git, loadCheck, maybe, named, read, readJson, rename, requireClean, sameWitness, save, textField as string, unchangedInputs } from "./evidence.mjs"
 
 // Fetch exactly the commit read at the beginning of THIS run. Dirty source
 // files and a concurrent later commit cannot enter this review.
@@ -334,7 +334,7 @@ export function publish(home, run, r, meta, config, classification = classifyFin
     if (fs.existsSync(dest) || fs.existsSync(path.join(home, "reports", "finished", meta.id + ".md")))
         throw new Error("This round was already published")
     atomic(temp, lines.join("\n"))
-    fs.renameSync(temp, dest)
+    rename(temp, dest)
     recordReopenings(home, h)
     return dest
 }
@@ -385,6 +385,6 @@ export function archive(home, name, note) {
         }
     }
     save(path.join(home, "state", name + ".disposition.json"), { report: name, disposition: note, at: new Date().toISOString() })
-    fs.renameSync(source, dest)
+    rename(source, dest)
     return dest
 }
