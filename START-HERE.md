@@ -1,5 +1,9 @@
 # Review operator guide
 
+This reviewer checks **Casai Phase 6 for correctness, simplifications and improvements**. Run `node audit.mjs init <casai-checkout>` to select the local Casai repository. Read the generated `REVIEW.md`, `STRATEGY.md` and `settings.json` for scope. Their reusable defaults are in `templates/`. Treat planned 6D work and encoded-worker release gates according to the pinned Casai records. Record setup verification and environment limits in the local `SETUP.md`. Use `start` when ready.
+
+The controller copies installed dependencies only when its lockfile inventory check passes, and caches them privately at `dependencies/<lock-hash>/node_modules`. Keeping that directory name preserves Node's transitive package resolution. It does not install packages automatically. If `BRIEF.md` reports unavailable dependencies, prepare a matching isolated installation or record the required check as incomplete; do not fall back to mutable live dependencies. Casai's optional native/decoder candidates require their own documented setup and version evidence. Keep `.env` files and credentials out of review snapshots.
+
 You control the audit through any local Codex chat with access to this checkout. Ask it to start, check, stop or resume the background reviewer. When a report arrives, you can verify and fix the issue yourself, ask the agent in your chat to do both, or divide those steps between you.
 
 The reviewer looks for bugs, simplifications and improvements. Each completed report traces a design question through real code, including rounds that find no behavioral defect. An actionable simplification gets its own ledger entry. The controller requests the chosen reasoning effort on the thread and turn, verifies the level Codex confirms, and records it in the report.
@@ -7,6 +11,12 @@ The reviewer looks for bugs, simplifications and improvements. Each completed re
 ## Check progress or a report
 
 Run `node audit.mjs status` from this checkout. It shows whether the controller is running, the commit a new round would receive, the last controller record and pending report filenames. Open a report under `reports/` to see its frozen SHA, reviewer thread, coverage, commands, findings, controls, limits, next experiment and saved probes. `reports/finished/` holds reports you or Codex have handled. Read `state/<filename>.disposition.json` for the recorded decision. The same filename survives archiving.
+
+`status` also shows the latest five recorded input requests. Run `node audit.mjs requests [RUN-ID]` to recover questions from the saved reviewer thread, including a round launched by an older controller, and show all local request records. The refresh only reads thread history; it does not resume the thread, start a model turn or interrupt its writer. Records live in `runs/<id>/requests/`. They are history, not a list of unanswered questions: the protocol does not supply answer state. Permission requests rejected before this recording support was installed cannot be reconstructed by this command.
+
+The background controller records reviewer questions and rejects server requests that require interactive approval. For Phase 6 browser checks, run the standalone Playwright development Chromium. From a round's `work` directory, run `node ../../../dev-browser.mjs ./browser-probe.mjs ../source --case connected --save ./browser.json` for a connected witness. The launcher loads Playwright from this review installation or the sibling Cascada development installation, opens the witness's fresh loopback address in a disposable browser profile, and closes the browser after the evidence runner finishes. The default executable is Playwright's managed Chromium. `CASAI_REVIEW_CHROMIUM` selects another development Chromium build.
+
+A running controller loads code changes on its next launch. `requests` and `status` work immediately from disk.
 
 For findings, attribution and fixes, read the local `FINDINGS.md` or run `node audit.mjs findings`. The command also shows newly published Codex keys awaiting triage. Imported source reports live under `sources/`.
 
@@ -19,6 +29,7 @@ Run these commands from the review folder. After a reboot, use `resume` to conti
 | Action | Command |
 | --- | --- |
 | Show status | `node audit.mjs status` |
+| Refresh saved questions and read request history | `node audit.mjs requests [RUN-ID]` |
 | List cross-agent findings and fixes | `node audit.mjs findings` |
 | Read safety incidents grouped for feedback | `node audit.mjs incidents` |
 | List saved observations from interrupted rounds | `node audit.mjs incomplete` |
@@ -32,6 +43,7 @@ Run these commands from the review folder. After a reboot, use `resume` to conti
 | Start with high effort and finish the round in progress after 4½ hours | `node audit.mjs start --effort high --stop-after-hours 4.5` |
 | End at a specific quota reset | `node audit.mjs start --until <ISO-timestamp-with-timezone>` |
 | Do one round and stop | `node audit.mjs once` |
+| Switch a running single round to the usual repeating reviews after publication | `node audit.mjs restart --repeat` |
 | Finish the current round, publish its report and stop | `node audit.mjs stop` |
 | Set a graceful stop for 4½ hours from now | `node audit.mjs stop --after-hours 4.5` |
 | Publish this round and reload the controller and instructions | `node audit.mjs restart` |
@@ -42,7 +54,7 @@ A new campaign defaults to a 16-hour hard deadline. Choose one time window. `--h
 
 Set the default effort in `settings.json` or use `--effort LEVEL` on `start`, `once`, `resume` or `restart`. The starter profile uses `ultra`. An explicit level carries forward in the campaign. A round with an established reviewer keeps its effort through recovery.
 
-`stop` and `restart` return as soon as the request is recorded. A restart waits for publication, loads the controller and settings from disk, and continues with the latest instructions and target commit. An explicit restart authorizes another round even if the current one finishes a single-round review or finds nothing important on its first pass. The existing time window still applies. A subsequent `stop` or `abort` cancels the restart. If the laptop restarts during the handoff, use `resume`.
+`stop` and `restart` return as soon as the request is recorded. A restart waits for publication, loads the controller and settings from disk, and continues with the latest instructions and target commit. Plain `restart` authorizes another round even after a clean first pass. Use `restart --repeat` to switch a single-round run to the regular campaign rules. Important findings continue with the same reviewer. A later clean round starts a fresh reviewer, and a clean first round ends the campaign. The existing time window still applies. A subsequent `stop` or `abort` cancels the restart. If the laptop restarts during the handoff, use `resume`.
 
 A reviewer already running when you install these controls can finish its round and reload through `restart`. Its original hard deadline applies until that handoff.
 

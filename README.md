@@ -1,49 +1,52 @@
-# Cascada Code Review
+# Casai Code Review
 
-Cascada Code Review runs a background Codex agent that looks for important bugs and tests ways to improve or simplify your code. It reviews a copy of your Git project and leaves reports with checks you can rerun. You or another agent can verify the findings and apply fixes.
+Review **Casai Phase 6 for correctness, simplifications and improvements** using the controller from [Cascada Code Review](https://github.com/geleto/cascada-code-review). Each round receives a frozen copy of the latest local Casai commit and produces replayable evidence. Production fixes stay with the project owner or their operator.
 
-## Start using it
+Initialize the reviewer with the path to your local Casai checkout. The controller defaults to `ultra` effort and a 45-minute planning allowance per round. Git tracks the reusable profile in `templates/`. Working settings, findings, snapshots and reports stay local.
 
-You’ll need Git, Node.js 24 and a signed-in Codex CLI that supports thread goals. In a local Codex chat with terminal access, paste this request with your project path.
+## Review scope
 
-> Clone `https://github.com/geleto/cascada-code-review` beside my project at `<project-path>`. Read `START-HERE.md` in the review folder, initialize the tool for my project, and show me its status.
+The profile covers modifier/configuration/type/tool migration, completed and incremental audio, original-media forwarding, PCM/WAV conversion, Node `.loadsAudio`, browser preparation, stream ownership, package consumers and documentation. Every pass sweeps all six configured coverage areas and examines a concrete simplification or improvement with an opposite control.
 
-For terminal setup, clone this tool beside your project and run `node audit.mjs init "../your-project"` from the clone. Setup leaves the reviewer stopped.
+The reviewer determines current status from the pinned roadmap and Phase 6 acceptance record. Implemented A/B and browser PCM/forwarding paths, encoded-worker candidates and planned 6D input composition are assessed according to their actual status. Missing planned features are not treated as implemented-contract defects. Later phases are outside scope except for shared Phase 6 boundaries.
 
-| What you want | Ask your Codex chat | Terminal command |
-| --- | --- | --- |
-| Start with a chosen effort and time window | “Use high effort for 4½ hours, then finish that round.” | `node audit.mjs start --effort high --stop-after-hours 4.5` |
-| Check progress | “What is the reviewer working on?” | `node audit.mjs status` |
-| Finish this round and stop | “Publish the current round’s report, then stop.” | `node audit.mjs stop` |
-| Schedule a graceful stop while running | “In 4½ hours, finish the round in progress and stop.” | `node audit.mjs stop --after-hours 4.5` |
-| Reload updates after this round | “Finish this round, then restart with my updated instructions.” | `node audit.mjs restart` |
-| Interrupt now | “Abort the review and save my place.” | `node audit.mjs abort` |
-| Resume | “Continue the saved review for two more hours.” | `node audit.mjs resume --hours 2` |
-| See findings | “What has been found or fixed?” | `node audit.mjs findings` |
+Initialization copies the protocol, experiment strategy and settings into the reviewer directory. Mock providers and local receivers are the default. Paid provider tests require opt-in. [Review protocol](templates/REVIEW.md) · [Strategy](templates/STRATEGY.md) · [Settings](templates/settings.json) · [Evidence requirements](EVIDENCE.md)
 
-The default effort is `ultra`. Use `--effort` with a level your model supports. A graceful stop lets the last round publish. Use `--hours` or `--until` for a hard deadline. If Wi-Fi drops, the controller retries. After a reboot, use `resume`.
+## Start and inspect
 
-## Check progress and use the results
+Run these commands from the reviewer directory with Node.js 24, Git and a signed-in Codex CLI supporting thread goals.
 
-- `status` shows the current round, any stop reason and which reports are ready. Open that round’s `work/PROGRESS.md` for its latest check.
-- `node audit.mjs incidents` lists safety stops and their feedback status. Set `autoSubmitFeedback` in `settings.json` to send one report to OpenAI per distinct cybersecurity stop. [Feedback controls](START-HERE.md#errors-and-recovery)
-- Give an independent reviewer `INCOMPLETE.md` to assess the evidence a stopped round already saved. Refresh the list with `node audit.mjs incomplete`.
-- Open a completed report in `reports/`. For a bug, run its replay command. For a simplification, inspect the tested patch and results.
-- To delegate, ask a Codex chat to read `<review-folder>/START-HERE.md`, verify the pending reports and fix confirmed issues.
-- Record decisions in `FINDINGS.md`, then use `finish` to archive the report in `reports/finished/`. [Report handling](START-HERE.md#handling-a-completed-report)
+| Action | Command |
+| --- | --- |
+| Initialize for a local Casai checkout | `node audit.mjs init <casai-checkout>` |
+| Inspect the target and controller | `node audit.mjs status` |
+| Recover reviewer questions without interrupting work | `node audit.mjs requests` |
+| Run one review round | `node audit.mjs once` |
+| Switch the current round to repeating reviews after it publishes | `node audit.mjs restart --repeat` |
+| Review at high effort for 4.5 hours, then finish the round | `node audit.mjs start --effort high --stop-after-hours 4.5` |
+| Finish the current round and stop | `node audit.mjs stop` |
+| Interrupt and preserve the checkpoint | `node audit.mjs abort` |
+| Resume for two hours | `node audit.mjs resume --hours 2` |
+| Inspect findings | `node audit.mjs findings` |
+| Run offline controller tests | `node --test audit.test.mjs` |
+
+See [START-HERE.md](START-HERE.md) for all controls, recovery, report handling and dependency preparation. A plain start has a 16-hour hard deadline; specify a window when appropriate. Notifications have no receiving chat until `supervisor` is configured. Automatic feedback submission defaults to disabled.
+
+`status` shows recorded questions and rejected interactive requests. Phase 6 browser checks use the standalone Playwright development Chromium. See the connected-probe command in [START-HERE.md](START-HERE.md).
 
 ## How rounds and reviewers work
 
-- Each new round reviews a read-only snapshot of the latest local commit.
-- The reviewer checks earlier reports and reuses evidence that still applies.
-- Only completed reports enter the inbox.
-- The reviewer can refine its testing strategy between rounds.
-- A new important finding keeps the same reviewer for another round.
-- A later round with no new important findings starts a new reviewer.
-- If any reviewer’s first round has no new important findings, the review stops.
+- Each new round pins the latest committed local `HEAD`; uncommitted changes are excluded.
+- The reviewer checks prior reports and reuses evidence whose inputs still apply.
+- An important new finding keeps the same reviewer for another round.
+- A later fully covered round without an important new finding starts a fresh reviewer.
+- A reviewer's first fully covered round without an important new finding stops the campaign.
+- Only validated completed reports enter `reports/`. Interrupted work remains in `runs/`.
 
-## Use it for another review task
+Record confirmed decisions and fixes in the local `FINDINGS.md`, then archive handled reports with `finish`. Keep the original reporters and replay the same witness against a proposed fix. Simplification reports include a private deletion patch and baseline/trial receipts. [Findings template](templates/FINDINGS.md)
 
-The starter profile tests asynchronous collections with ready, delayed and failed inputs. In a separate clone of this tool, run `node audit.mjs init "../target-project"`. Choose review areas in `settings.json`, describe expected behavior in `REVIEW.md`, and put suggested experiments in `STRATEGY.md`. [Starter settings](templates/settings.json) · [Review instructions](templates/REVIEW.md)
+## Reuse the profile
 
-[All commands and recovery](START-HERE.md) · [Replay guide](EVIDENCE.md) · [BSD 2-Clause license](LICENSE)
+Run `node audit.mjs init <casai-checkout>` in a separate clone for each independent campaign. Initialization creates the local settings and instructions. Use `start` when you are ready to review.
+
+[Profile settings](templates/settings.json) · [Review protocol](templates/REVIEW.md) · [Tactics](templates/STRATEGY.md) · [BSD 2-Clause license](LICENSE)

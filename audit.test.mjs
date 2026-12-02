@@ -6,13 +6,16 @@ import path from "node:path"
 import { spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { digest, git, read, readJson, replay, save } from "./evidence.mjs"
-import { archive, checkSource, freeze, inventory, ledger, publish, publishedReport, recordReopenings,
+import { archive, checkSource, dependencies, freeze, inventory, ledger, publish, publishedReport, recordReopenings,
     reportFiles, updateStrategy, validate } from "./reports.mjs"
-import { campaign, endTime, firstClean, launchOptions, nextRound, runOne, stateLabel, stopReason, terminalAlert } from "./audit.mjs"
-import { reviewRound, rpcClient } from "./reviewer.mjs"
+import { campaign, endTime, firstClean, launchOptions, nextRound, recordRequest, requestHistory, runOne, stateLabel, stopReason, terminalAlert } from "./audit.mjs"
+import { readReviewerRequests, reviewRound, rpcClient } from "./reviewer.mjs"
 import { incidentLog, markIncidentSent, previewIncident, recordIncident, submitIncident, writeIncompleteLog } from "./incidents.mjs"
 
 const config = { name: "Example feature", coverage: ["outcomes", "lifetime"] }
+// These integration cases launch many Node/Git processes sequentially.
+// Windows startup cost must not consume the entire fixture's wall-clock budget.
+const processTestTimeout = milliseconds => process.platform === "win32" ? milliseconds * 3 : milliseconds
 function temporary(t) {
     const parent = fs.realpathSync(os.tmpdir())
     const dir = fs.mkdtempSync(path.join(parent, "codex-review-check-"))
@@ -105,6 +108,46 @@ test("a new snapshot reads current HEAD and excludes every uncommitted layer", t
     fs.writeFileSync(path.join(a, "value"), "edited")
     assert.throws(() => checkSource(a, first), /pinned commit/)
 })
+test("private dependencies resolve transitive packages and stay isolated from the live install", t => {
+    const home = temporary(t), repo = path.join(home, "live"), source = path.join(home, "source")
+    const modules = path.join(repo, "node_modules")
+    const packages = {
+        "node_modules/entry-package": { version: "1.0.0", integrity: "entry" },
+        "node_modules/shared-package": { version: "1.0.0", integrity: "shared" }
+    }
+    const lock = JSON.stringify({ lockfileVersion: 3, packages })
+    for (const dir of [source, path.join(modules, "entry-package"), path.join(modules, "shared-package")])
+        fs.mkdirSync(dir, { recursive: true })
+    for (const dir of [repo, source, modules]) fs.writeFileSync(path.join(dir, dir === modules ? ".package-lock.json" : "package-lock.json"), lock)
+    fs.writeFileSync(path.join(modules, "entry-package/package.json"), JSON.stringify({ name: "entry-package", type: "module", main: "index.js" }))
+    fs.writeFileSync(path.join(modules, "entry-package/index.js"), "import shared from 'shared-package'; export default shared.value\n")
+    fs.writeFileSync(path.join(modules, "shared-package/package.json"), JSON.stringify({ name: "shared-package", main: "index.js" }))
+    fs.writeFileSync(path.join(modules, "shared-package/index.js"), "exports.value = 42\n")
+    const observe = cwd => {
+        const reply = spawnSync(process.execPath, ["--input-type=module", "-e", "import value from 'entry-package'; console.log(value)"],
+            { cwd, encoding: "utf8", windowsHide: true, timeout: 10000 })
+        assert.equal(reply.status, 0, reply.error?.message ?? reply.stderr)
+        assert.equal(reply.stdout.trim(), "42")
+    }
+    assert.match(dependencies(home, repo, source), /Private test dependencies/)
+    assert.equal(path.basename(fs.realpathSync(path.join(source, "node_modules"))), "node_modules")
+    assert.notEqual(fs.realpathSync(path.join(source, "node_modules")), fs.realpathSync(modules))
+    observe(source)
+    fs.writeFileSync(path.join(modules, "shared-package/index.js"), "exports.value = 99\n")
+    const next = path.join(home, "next")
+    fs.mkdirSync(next)
+    fs.writeFileSync(path.join(next, "package-lock.json"), lock)
+    assert.match(dependencies(home, repo, next), /Private test dependencies/)
+    observe(next)
+    const mismatch = path.join(home, "mismatch")
+    fs.mkdirSync(mismatch)
+    fs.writeFileSync(path.join(mismatch, "package-lock.json"), lock + "\n")
+    fs.writeFileSync(path.join(repo, "package-lock.json"), lock + "\n")
+    fs.writeFileSync(path.join(modules, ".package-lock.json"), JSON.stringify({ packages: { "node_modules/shared-package": { version: "2.0.0" } } }))
+    assert.match(dependencies(home, repo, mismatch), /inventory differs/)
+    assert.equal(fs.existsSync(path.join(mismatch, "node_modules")), false)
+})
+
 const sha = "a".repeat(40)
 function fixture(t) {
     const home = temporary(t)
@@ -500,7 +543,7 @@ test("transient launch failures retry once and reported effort mismatch ends the
     const mismatch = () => { throw new Error("Reasoning effort mismatch") }
     await assert.rejects(campaign("start", () => undefined, mismatch, () => assert.fail("must not start another chat")), /Reasoning effort mismatch/)
 })
-function fakeReviewer({ effort = "ultra", repliedEffort = effort, outcome = "completed", stopOnGoal, ready = true, previousThread, resumeError, latest, recovering, savedTurn, turnBase, previousFailure, live, onRequest, nativeSafetyCheck, inspectSafety } = {}) {
+function fakeReviewer({ effort = "ultra", repliedEffort = effort, outcome = "completed", stopOnGoal, ready = true, previousThread, resumeError, latest, recovering, savedTurn, turnBase, previousFailure, live, onRequest, nativeSafetyCheck, inspectSafety, attention } = {}) {
     const calls = [], events = new Set(), checkpoints = []
     let stop, closed = false
     const open = () => ({
@@ -529,9 +572,113 @@ function fakeReviewer({ effort = "ultra", repliedEffort = effort, outcome = "com
         }
     })
     return { calls, checkpoints, closed: () => closed, run: () => reviewRound({ effort, work: "fixture/work", objective: "offline fixture",
-        previousThread, recovering, savedTurn, turnBase, previousFailure, nativeSafetyCheck, inspectSafety, recoveryNote: recovering ? "Read PROGRESS.md" : undefined,
+        previousThread, recovering, savedTurn, turnBase, previousFailure, nativeSafetyCheck, inspectSafety, attention, recoveryNote: recovering ? "Read PROGRESS.md" : undefined,
         open, stopped: () => stop, checkpoint: v => checkpoints.push(v), hasResult: () => ready }) }
 }
+
+test("reviewer questions survive status, duplicate events and recovery without claiming a pending approval", async t => {
+    const root = temporary(t), attention = request => recordRequest(root, request)
+    const item = { type: "agentMessage", id: "question", questions: [{ title: "Enable a browser or run the probe?", options: ["Enable browser", "Run probe"] }] }
+    const reviewer = fakeReviewer({ attention, onRequest(method, p, emit) {
+        if (method !== "thread/goal/set" || p.status !== "active") return
+        emit("item/completed", { threadId: "unrelated", turnId: "test-turn", item: { ...item, id: "unrelated" } })
+        emit("item/started", { threadId: p.threadId, turnId: "test-turn", item })
+        emit("item/completed", { threadId: p.threadId, turnId: "test-turn", item })
+        emit("client/requestRejected", { kind: "rejected", method: "item/permissions/requestApproval", requestId: 7,
+            threadId: p.threadId, turnId: "test-turn", itemId: "approval" })
+    } })
+    await reviewer.run()
+    assert.equal(fs.readdirSync(path.join(root, "requests")).length, 2)
+    const history = requestHistory(root)
+    assert.match(history, /Enable a browser or run the probe\?/)
+    assert.match(history, /Rejected by unattended client: item\/permissions\/requestApproval/)
+    assert.match(history, /history only, answer state is not tracked/)
+    assert.match(history, /do not create an approval prompt/)
+    assert.ok(!history.includes("unrelated"))
+    const recovered = []
+    await fakeReviewer({ previousThread: "saved", recovering: true, savedTurn: "saved-turn", turnBase: "older",
+        latest: { id: "saved-turn", status: "completed", items: [item] }, attention: r => recovered.push(r),
+        onRequest(method, p, emit) {
+            if (method !== "thread/resume") return
+            assert.equal(p.initialTurnsPage.itemsView, "full")
+            emit("item/completed", { threadId: "unrelated", turnId: "saved-turn", item })
+            emit("item/completed", { threadId: "saved", turnId: "older", item })
+            emit("item/completed", { threadId: "saved", turnId: "saved-turn", item })
+        } }).run()
+    assert.equal(recovered.length, 2) // live event and snapshot; the durable store deduplicates
+    assert.ok(recovered.every(r => r.threadId === "saved" && r.turnId === "saved-turn"))
+    assert.match(requestHistory(path.join(root, "empty")), /No recorded input requests/)
+})
+
+test("request history refresh is read-only, paginated, round-scoped and closes on failure", async t => {
+    const root = temporary(t), calls = [], since = 100999
+    const item = id => ({ type: "agentMessage", id, questions: [{ title: id, options: null }] })
+    let closed = false
+    const open = () => ({ notify() {}, async close() { closed = true }, async request(method, p) {
+        calls.push([method, p])
+        if (method === "initialize") return {}
+        assert.equal(method, "thread/turns/list")
+        assert.equal(p.threadId, "owned")
+        assert.equal(p.itemsView, "full")
+        return p.cursor ? { data: [{ id: "current-a", startedAt: 100, items: [item("first question")] },
+            { id: "old-round", startedAt: 99, items: [item("exclude old round")] }], nextCursor: "unused" } :
+            { data: [{ id: "current-b", startedAt: null, items: [item("latest question")] },
+                { id: "unknown", startedAt: null, items: [item("exclude unknown")] }], nextCursor: "next" }
+    } })
+    const refresh = () => readReviewerRequests({ threadId: "owned", since, savedTurn: "current-b", open, attention: r => recordRequest(root, r) })
+    await refresh()
+    assert.equal(closed, true)
+    assert.equal(calls.length, 3)
+    assert.equal(calls[2][1].cursor, "next")
+    const history = requestHistory(root)
+    assert.match(history, /first question/)
+    assert.match(history, /latest question/)
+    assert.doesNotMatch(history, /exclude/)
+    await refresh()
+    assert.equal(fs.readdirSync(path.join(root, "requests")).length, 2)
+    closed = false
+    await assert.rejects(readReviewerRequests({ threadId: "owned", since, attention() {}, open: () => ({
+        notify() {}, async close() { closed = true }, async request(method) {
+            if (method !== "initialize") throw new Error("history unavailable")
+        }
+    }) }), /history unavailable/)
+    assert.equal(closed, true)
+    assert.equal(requestHistory(root), history)
+})
+
+test("interactive RPC requests are exposed and rejected without granting or recording secrets", async t => {
+    const root = temporary(t), requests = []
+    fs.writeFileSync(path.join(root, "app-server"), `require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+        const r = JSON.parse(line)
+        if (r.method === "initialize") {
+            console.log(JSON.stringify({id:r.id,result:{}}))
+            console.log(JSON.stringify({id:"approval",method:"item/permissions/requestApproval",params:{threadId:"owned",turnId:"turn",itemId:"permission",permissions:{secret:"not retained"}}}))
+            console.log(JSON.stringify({id:"input",method:"item/tool/requestUserInput",params:{threadId:"owned",turnId:"turn",itemId:"input",questions:[{question:"private prompt",isSecret:true,options:[{label:"private option"}]},{question:"Which runtime?",isSecret:false,options:[{label:"Browser"}]}]}}))
+        } else if (r.id === "approval" || r.id === "input") {
+            require("node:fs").appendFileSync("responses.jsonl",JSON.stringify(r)+"\\n")
+            if (r.id === "input") console.log(JSON.stringify({method:"fixture/done",params:{}}))
+        }
+    })`)
+    const rpc = rpcClient(process.execPath, root, path.join(root, "log"))
+    let timer
+    try {
+        const done = new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error("The offline RPC peer did not receive both rejections")), 10000)
+            rpc.events.add((method, p) => {
+                if (method === "client/requestRejected") requests.push(p)
+                if (method === "fixture/done") resolve()
+            })
+        })
+        await rpc.request("initialize", {})
+        await done
+        assert.equal(requests.length, 2)
+        assert.equal(requests[0].method, "item/permissions/requestApproval")
+        assert.match(JSON.stringify(requests), /Which runtime\?/)
+        assert.doesNotMatch(JSON.stringify(requests), /not retained|private prompt|private option/)
+        const responses = read(path.join(root, "responses.jsonl")).trim().split("\n").map(JSON.parse)
+        assert.ok(responses.every(r => r.error.code === -32601 && !r.result))
+    } finally { clearTimeout(timer); await rpc.close() }
+})
 test("the thread, turn and report use the selected reasoning effort", async () => {
     for (const effort of ["medium", "high", "ultra"]) {
         const r = fakeReviewer({ effort })
@@ -1081,7 +1228,7 @@ test("a stalled native reconnect yields the saved turn, while a silent RPC honor
     assert.ok(!r.calls.some(([method]) => method === "turn/interrupt"))
 })
 
-test("a roaming laptop resumes the same round across DNS loss, a dropped stream and lost RPC replies", { timeout: 20000 }, async t => {
+test("a roaming laptop resumes the same round across DNS loss, a dropped stream and lost RPC replies", { timeout: processTestTimeout(20000) }, async t => {
     const f = recoveryFixture(t), waits = []
     let work, id
     // Node runs this local stdio peer in place of the Codex executable.
@@ -1191,7 +1338,7 @@ function commandFixture(t) {
         return r.text
     }
     async function waitStatus(label, matches = () => true) {
-        const end = Date.now() + 9000
+        const end = Date.now() + processTestTimeout(9000)
         let s
         do {
             s = ok("status")
@@ -1203,7 +1350,7 @@ function commandFixture(t) {
     return { ...f, command, ok, waitStatus, reviewer }
 }
 
-test("public commands recover a saved round, deliver alerts and honor graceful stop or immediate abort", { timeout: 35000 }, async t => {
+test("public commands recover a saved round, deliver alerts and honor graceful stop or immediate abort", { timeout: processTestTimeout(35000) }, async t => {
     const f = commandFixture(t), { root, command, ok, waitStatus } = f
     fs.appendFileSync(path.join(root, "queue"), `
         const reason = require("node:fs").existsSync("force-error")
@@ -1324,7 +1471,7 @@ test("public commands recover a saved round, deliver alerts and honor graceful s
     } finally { ok("abort") }
 })
 
-test("a graceful restart loads edited files after publication and a fractional stop survives an offline restart", { timeout: 30000 }, async t => {
+test("a graceful restart loads edited files after publication and a fractional stop survives an offline restart", { timeout: processTestTimeout(30000) }, async t => {
     const { root, commit, reviewer, command, ok, waitStatus } = commandFixture(t)
     const controllerFile = path.join(root, "state", "controller.json"), profile = path.join(root, "settings.json")
     function install(version) {
@@ -1423,7 +1570,7 @@ test("a graceful restart loads edited files after publication and a fractional s
     } finally { ok("abort") }
 })
 
-test("an explicit restart survives a reboot and starts one more round after a clean verdict or single-round completion", { timeout: 22000 }, async t => {
+test("an explicit restart survives a reboot and starts one more round after a clean verdict or single-round completion", { timeout: processTestTimeout(22000) }, async t => {
     const { root, reviewer, ok, waitStatus } = commandFixture(t)
     const cursor = () => readJson(path.join(root, "state", "controller.json"))
     reviewer(`
@@ -1466,5 +1613,48 @@ test("an explicit restart survives a reboot and starts one more round after a cl
             await waitStatus("Stopped", () => cursor().run === second)
             assert.equal(reportFiles(root).length, important ? 4 : 2)
         }
+    } finally { ok("abort") }
+})
+
+test("switch a running single round to repeating reviews at publication, honoring convergence and stop", { timeout: processTestTimeout(40000) }, async t => {
+    const { root, reviewer, ok, waitStatus } = commandFixture(t)
+    const state = () => readJson(path.join(root, "state", "controller.json"))
+    const release = id => fs.writeFileSync(path.join(root, "runs", id, "work", "release"), "")
+    const important = path.join(root, "important")
+    reviewer(`
+        o.checkpoint({threadId:"same-reviewer",phase:"reviewing",model:"mock",effort:o.effort})
+        while (!fs.existsSync(path.join(o.work, "release"))) {
+            if (o.stopped()) throw new Error(o.stopped())
+            await new Promise(done => setTimeout(done, 20))
+        }
+    `)
+    try {
+        for (const outcome of ["clean", "stop", "repeat"]) {
+            ok("once", "--new", "--hours", "1")
+            await waitStatus("Running", () => state().phase === "reviewing")
+            const first = state()
+            ok("restart", "--repeat")
+            assert.match(ok("status"), /Repeating mode requested after the current round/)
+            assert.equal(state().run, first.run)
+            if (outcome !== "clean") fs.writeFileSync(important, outcome + "-finding")
+            if (outcome === "stop") ok("stop")
+            release(first.run)
+            if (outcome === "repeat") {
+                await waitStatus("Running", () => state().phase === "reviewing" && state().run !== first.run)
+                const second = state()
+                assert.equal(second.mode, "start")
+                assert.equal(second.until, first.until)
+                assert.equal(second.roundInChat, 2)
+                assert.equal(readJson(path.join(root, "runs", second.run, "run.json")).carryThread, "same-reviewer")
+                fs.unlinkSync(important)
+                release(second.run)
+                await waitStatus("Running", () => state().phase === "reviewing" && state().run !== second.run)
+                assert.equal(state().roundInChat, 1)
+                release(state().run)
+            }
+            await waitStatus("Stopped", () => state().phase === (outcome === "stop" ? "stopped" : "converged"))
+            if (outcome !== "repeat") assert.equal(state().run, first.run)
+        }
+        assert.equal(reportFiles(root).length, 5)
     } finally { ok("abort") }
 })

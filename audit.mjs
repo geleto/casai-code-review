@@ -24,7 +24,7 @@ const maybeJson = f => { const v = maybe(f); return v && JSON.parse(v) }
 export const firstClean = "No new important findings in this reviewer's first round"
 const roundStop = "stopped before the next round"
 const completedBoundary = (reason, request) => reason === roundStop ||
-    (!request?.onlyIfContinuing && (reason === firstClean || reason === "single round complete"))
+    (!request?.onlyIfContinuing && (reason === "single round complete" || (reason === firstClean && !request?.repeat)))
 const roundStopFile = id => path.join(state, id + ".stop-after-round.json")
 const roundRequest = info => info?.campaignId && maybeJson(roundStopFile(info.campaignId))
 const windowFile = id => path.join(state, id + ".window.json")
@@ -46,13 +46,15 @@ export function endTime(args, now = Date.now()) {
     if (!Number.isFinite(end) || end <= now || !Number.isFinite(new Date(end).getTime())) throw new Error("Specify a future deadline with a timezone, or positive hours")
     return end
 }
-function launchArgs(args, now = Date.now()) {
+function launchArgs(args, now = Date.now(), restart = false) {
     const { values } = parseArgs({ args, options: { new: { type: "boolean" }, effort: { type: "string" },
-        hours: { type: "string" }, until: { type: "string" }, "stop-after-hours": { type: "string" } } })
+        hours: { type: "string" }, until: { type: "string" }, "stop-after-hours": { type: "string" },
+        ...(restart ? { repeat: { type: "boolean" } } : {}) } })
     const limits = ["hours", "until", "stop-after-hours"].filter(key => values[key] !== undefined)
     if (limits.length > 1) throw new Error("Choose one time window: --hours, --until or --stop-after-hours.")
     const options = {}
     if (values.new) options.fresh = true
+    if (values.repeat) options.repeat = true
     if (values.effort !== undefined) {
         if (!values.effort.trim()) throw new Error("--effort needs a reasoning level supported by the model.")
         options.effort = values.effort.trim()
@@ -96,15 +98,22 @@ async function status() {
         const window = timeWindow(info), request = roundRequest(info)
         if (running || !info.ended) {
             console.log(window.graceful ? "Graceful stop scheduled for" : "Hard deadline", window.until)
+            if (info.mode) console.log("Campaign mode", info.mode === "once" ? "single round" : "repeating")
             if (info.run) {
                 const effort = maybeJson(path.join(home, "runs", info.run, "run.json"))?.effort
                 if (effort) console.log("Round reasoning effort", effort)
             }
         }
         if (running && info.retryAt) console.log("Next attempt", info.retryAt)
-        if (!info.restartError && restartTicket(request) && (running || (completedBoundary(info.reason, request) && Date.now() < Date.parse(window.until)))) console.log("Restart requested after the current round.")
+        if (!info.restartError && restartTicket(request) && (running || (completedBoundary(info.reason, request) && Date.now() < Date.parse(window.until))))
+            console.log(request.repeat ? "Repeating mode requested after the current round. A clean first pass ends the campaign." : "Restart requested after the current round.")
         else if (running && (request || gracefulStopDue(window))) console.log("Will stop before starting another round.")
-        if (info.run) console.log("Round", path.join(home, "runs", info.run), "| Commit", info.commit ?? "being selected")
+        if (info.run) {
+            const run = path.join(home, "runs", info.run)
+            console.log("Round", run, "| Commit", info.commit ?? "being selected")
+            console.log(requestHistory(run, 5))
+            console.log("Refresh saved reviewer questions: node audit.mjs requests")
+        }
         if (info.run && !running && (info.phase !== "converged" || info.restartError)) console.log("Continue saved work with: node audit.mjs start")
     }
     const alert = maybeJson(path.join(state, "last-alert.json"))
@@ -115,6 +124,31 @@ async function status() {
     if (fs.existsSync(path.join(home, "INCOMPLETE.md"))) console.log("Interrupted review handoffs", path.join(home, "INCOMPLETE.md"))
     console.log(inbox.length, "pending reports |", finished.length, "finished reports")
     for (const file of inbox) console.log(file)
+}
+export function recordRequest(run, request) {
+    const folder = path.join(run, "requests")
+    fs.mkdirSync(folder, { recursive: true })
+    const key = digest(JSON.stringify([request.threadId, request.turnId, request.itemId, request.kind, request.method, request.requestId]))
+    const file = path.join(folder, key + ".json"), previous = maybeJson(file)
+    // Separate records prevent a read-only refresh racing the running controller
+    // from overwriting another request. Started/completed item events deduplicate.
+    save(file, { ...request, recordedAt: previous?.recordedAt ?? iso() })
+}
+export function requestHistory(run, limit = Infinity) {
+    const folder = path.join(run, "requests")
+    const rows = fs.existsSync(folder) ? fs.readdirSync(folder).filter(f => /^[a-f0-9]{64}\.json$/.test(f))
+        .map(f => readJson(path.join(folder, f))).sort((a, b) => a.recordedAt.localeCompare(b.recordedAt)) : []
+    if (!rows.length) return "No recorded input requests. This is not a check for pending app permission prompts."
+    const lines = [rows.length + " recorded input request(s); history only, answer state is not tracked."]
+    for (const request of rows.slice(-limit)) {
+        lines.push((request.kind === "rejected" ? "Rejected by unattended client: " + request.method : "Reviewer question") + " | recorded " + request.recordedAt)
+        for (const q of request.questions ?? []) {
+            lines.push("  " + q.title)
+            if (q.options?.length) lines.push("  Options: " + q.options.join(" | "))
+        }
+    }
+    lines.push("These records do not create an approval prompt or authorize access. Details: " + folder)
+    return lines.join("\n")
 }
 export function stateLabel(running, info) {
     if (running && info?.phase === "reconnecting") return "Waiting to reconnect"
@@ -297,7 +331,7 @@ export async function runOne({ root, config, previous, onceRun, deadline, gracef
                 checkStop()
                 await review({ binary: config.codex, effort: meta.effort, work, log: path.join(run, "codex.log"), objective, stopped,
                     previousThread: meta.threadId ?? meta.carryThread, savedTurn: meta.turnId, turnBase: meta.turnBase, previousFailure: prior?.reason, recovering: Boolean(prior && meta.threadId),
-                    nativeSafetyCheck: meta.nativeSafetyCheck, inspectSafety,
+                    nativeSafetyCheck: meta.nativeSafetyCheck, inspectSafety, attention: request => recordRequest(run, request),
                     finishOnly: Boolean(meta.accepted), recoveryNote, checkpoint, hasResult: accept })
             }
             checkStop()
@@ -406,8 +440,9 @@ async function run(action, requested, options, replacing, ticket) {
         // An explicit restart after a clean first round authorizes one new
         // reviewer. Its own first clean round still ends the campaign.
         if (restarting && prior.phase === "converged") prior = { ...prior, run: undefined, phase: "stopped", reason: "single round complete" }
-        const { mode, window, run: priorRun, effortOverride } = launchOptions(action,
+        const { mode: savedMode, window, run: priorRun, effortOverride } = launchOptions(action,
             { effort: restarting ? request.effort : undefined, ...options }, prior, requested)
+        const mode = restarting && request.repeat ? "start" : savedMode
         config.effort = effortOverride ?? config.effort
         if (typeof config.effort !== "string" || !config.effort.trim()) throw new Error("Set a reasoning level in settings.json or pass --effort LEVEL.")
         if (pendingTicket && !restarting && options.effort) save(roundStopFile(prior.campaignId), { ...request, effort: options.effort })
@@ -483,7 +518,7 @@ async function restartController(campaignId, ticket, config) {
 function requestRestart(campaignId, options) {
     const ticket = randomUUID()
     if (options.window) save(windowFile(campaignId), options.window)
-    save(roundStopFile(campaignId), { at: iso(), restart: ticket, effort: options.effort, onlyIfContinuing: options.onlyIfContinuing })
+    save(roundStopFile(campaignId), { at: iso(), restart: ticket, effort: options.effort, onlyIfContinuing: options.onlyIfContinuing, repeat: options.repeat })
     return ticket
 }
 // A controller launched before restart support honors the same finish-round
@@ -525,6 +560,20 @@ export async function main(args) {
         return
     }
     if (action === "status") return status()
+    if (action === "requests") {
+        if (rest.length > 1) throw new Error("Use requests [RUN-ID].")
+        const id = rest[0] ?? maybeJson(controller)?.run
+        if (!id) { console.log("No saved review round."); return }
+        const run = path.resolve(home, "runs", id)
+        if (path.relative(path.join(home, "runs"), path.dirname(run))) throw new Error("Use a run ID from this checkout.")
+        const meta = readJson(path.join(run, "run.json"))
+        try {
+            if (meta.threadId) await codex.readReviewerRequests({ binary: settings().codex, work: path.join(run, "work"),
+                log: path.join(run, "requests.log"), threadId: meta.threadId, since: Date.parse(meta.started), savedTurn: meta.turnId,
+                attention: request => recordRequest(run, request) })
+        } finally { console.log(requestHistory(run)) }
+        return
+    }
     if (action === "incomplete") { console.log(writeIncompleteLog(home).trimEnd()); return }
     if (action === "incidents") {
         if (!rest.length) console.log(incidentLog(home).trimEnd())
@@ -563,7 +612,7 @@ export async function main(args) {
     if (action === "stop" || action === "restart") {
         let options = {}
         if (action === "restart") {
-            options = launchArgs(rest)
+            options = launchArgs(rest, Date.now(), true)
             if (options.fresh) throw new Error("Restart continues the current campaign. Use start --new for a fresh campaign.")
         } else if (rest.length) {
             if (rest.length !== 2 || rest[0] !== "--after-hours") throw new Error("Use stop [--after-hours N] to finish a round or abort to interrupt it now.")
@@ -579,7 +628,8 @@ export async function main(args) {
         if (action === "restart" || (options.window && info.graceful === undefined)) {
             if (info.graceful === undefined) await background(["_handoff", info.campaignId, JSON.stringify({ ...options, onlyIfContinuing: action === "stop" })])
             else requestRestart(info.campaignId, options)
-            console.log("Restart requested. The current round can finish and publish before the controller reloads.")
+            console.log(options.repeat ? "Repeating mode requested after publication. A clean first pass ends the campaign."
+                : "Restart requested. The current round can finish and publish before the controller reloads.")
         } else if (options.window) {
             save(windowFile(info.campaignId), options.window)
         } else {
@@ -600,7 +650,7 @@ export async function main(args) {
     if (action === "_run" && process.send && ["start", "once", "resume"].includes(rest[0]))
         return run(rest[0], Number(rest[1]), JSON.parse(rest[2]), rest[3], rest[4])
     if (action === "_handoff" && process.send) return legacyHandoff(rest[0], JSON.parse(rest[1]))
-    throw new Error("Commands: init CHECKOUT | status | findings | incidents | incomplete | check RUN-ID | start [--new] | resume | once | restart | stop [--after-hours N] | abort | finish REPORT.md DISPOSITION. Launch options: --effort LEVEL and --hours N | --until ISO | --stop-after-hours N.")
+    throw new Error("Commands: init CHECKOUT | status | requests [RUN-ID] | findings | incidents | incomplete | check RUN-ID | start [--new] | resume | once | restart [--repeat] | stop [--after-hours N] | abort | finish REPORT.md DISPOSITION. Launch options: --effort LEVEL and --hours N | --until ISO | --stop-after-hours N.")
 }
 if (process.argv[1] && !path.relative(path.resolve(process.argv[1]), script)) main(process.argv.slice(2)).catch(e => {
     const message = e.code === "EADDRINUSE" ? "A review controller is already running." : e.message

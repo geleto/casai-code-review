@@ -24,7 +24,9 @@ export function checkSource(source, sha) {
 export function dependencies(home, repo, source) {
     const lock = maybe(path.join(source, "package-lock.json"))
     if (!lock) return "No committed package-lock.json"
-    const id = digest(lock), cache = path.join(home, "dependencies", id)
+    // Keep the real directory named node_modules: Node resolves transitive
+    // imports from real paths after following the checkout's junction.
+    const id = digest(lock), cache = path.join(home, "dependencies", id, "node_modules")
     if (!fs.existsSync(cache)) {
         const live = path.join(repo, "node_modules"), installed = maybe(path.join(live, ".package-lock.json"))
         if (maybe(path.join(repo, "package-lock.json"))?.replaceAll("\r\n", "\n") !== lock.replaceAll("\r\n", "\n") || !installed)
@@ -34,6 +36,7 @@ export function dependencies(home, repo, source) {
             packages[k].version !== v.version || packages[k].integrity !== v.integrity))
             return "Installed dependency inventory differs from this checkout. Use standalone Node probes."
         const temp = cache + "." + randomUUID()
+        fs.mkdirSync(path.dirname(cache), { recursive: true })
         fs.cpSync(live, temp, { recursive: true, verbatimSymlinks: true })
         fs.renameSync(temp, cache)
     }

@@ -5,6 +5,22 @@ import { safetyCode } from "./incidents.mjs"
 
 const delay = ms => new Promise(done => setTimeout(done, ms))
 
+function questionItem(threadId, turnId, item) {
+    if (item?.type !== "agentMessage" || !item.questions?.length) return
+    return { kind: "question", threadId, turnId, itemId: item.id,
+        questions: item.questions.map(q => ({ title: q.title, options: q.options })) }
+}
+
+function rejectedRequest(message) {
+    const p = message.params ?? {}
+    // Record routing and prompts, never arbitrary tool arguments, tokens or answers.
+    return { kind: "rejected", method: message.method, requestId: message.id,
+        threadId: p.threadId, turnId: p.turnId, itemId: p.itemId,
+        ...(message.method === "item/tool/requestUserInput" ? { questions: p.questions?.map(q => q.isSecret ?
+            { title: "Secret input requested; use an interactive client." } :
+            { title: q.question, options: q.options?.map(o => o.label) }) } : {}) }
+}
+
 // Only failures at the Codex boundary can put a round into reconnect mode.
 // An offline probe or a broken local checkout is still an ordinary review error.
 function connectionError(message) {
@@ -82,7 +98,9 @@ export function rpcClient(binary, cwd, log, stopped) {
                 call.resolve(msg.result)
             }
         } else if (msg.method && msg.id !== undefined) {
-            // No external tools or approvals are required for a local review.
+            // This client cannot obtain interactive approval. Expose the failure
+            // locally before rejecting it; never silently grant a request.
+            for (const listen of events) listen("client/requestRejected", rejectedRequest(msg))
             send({ id: msg.id, error: { code: -32601, message: "Unattended local review has no interactive client for " + msg.method } })
         } else if (msg.method) {
             for (const listen of events) listen(msg.method, msg.params)
@@ -120,15 +138,44 @@ export function rpcClient(binary, cwd, log, stopped) {
     }
 }
 
+// Recover questions from stored items without attaching a writer or starting work.
+// A stored question is history: the protocol does not say whether it was answered.
+export async function readReviewerRequests({ binary, work, log, threadId, since, savedTurn, attention, open = rpcClient }) {
+    const rpc = open(binary, work, log)
+    try {
+        await rpc.request("initialize", { clientInfo: { name: "local_review_requests", version: "1" }, capabilities: { experimentalApi: true } })
+        rpc.notify("initialized")
+        const cursors = new Set()
+        let cursor
+        do {
+            const page = await rpc.request("thread/turns/list", { threadId, limit: 20, sortDirection: "desc", itemsView: "full",
+                ...(cursor ? { cursor } : {}) })
+            for (const turn of page.data) {
+                // Native turn timestamps have second precision; round checkpoints have milliseconds.
+                if (turn.startedAt != null && turn.startedAt < Math.floor(since / 1000)) return
+                if (turn.startedAt == null && turn.id !== savedTurn) continue
+                for (const item of turn.items ?? []) {
+                    const request = questionItem(threadId, turn.id, item)
+                    if (request) attention(request)
+                }
+            }
+            cursor = page.nextCursor
+            if (cursor && cursors.has(cursor)) throw new Error("Codex repeated the reviewer history cursor")
+            cursors.add(cursor)
+        } while (cursor)
+    } finally { await rpc.close() }
+}
+
 // The client owns only this one reviewer. It never resumes the supervisor.
 export async function reviewRound({ binary, effort, work, log, objective, stopped, checkpoint, hasResult,
     previousThread, savedTurn, turnBase, previousFailure, recovering = false, finishOnly = false, recoveryNote,
-    nativeSafetyCheck, inspectSafety, open = rpcClient }) {
+    nativeSafetyCheck, inspectSafety, attention, open = rpcClient }) {
     if (stopped()) throw new Error(stopped())
     const rpc = open(binary, work, log, stopped)
     let threadId, turnId, failure, goal, lastTurn, armed = false, finishedAt = 0, completed = finishOnly
     let nextCheck = Date.now() + 60000, nativeRetry, attachingTurn, observed = 0, attaching = true
     let pendingInspection, watchedSafety
+    const attachingRequests = []
     const persistedWarning = nativeSafetyCheck && Object.assign(new Error(nativeSafetyCheck.message),
         { retryable: false, safetyCode: nativeSafetyCheck.code, turn: nativeSafetyCheck.turn })
     const monitorSavedTurn = recovering && persistedWarning && persistedWarning.turn === savedTurn && previousFailure !== persistedWarning.message
@@ -155,9 +202,19 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
         inspectSafety?.(watchedSafety, "Codex completed the same turn")
         watchedSafety = undefined
     }
+    function recordRequest(request) {
+        if ((request.threadId && request.threadId !== threadId) || (turnBase && request.turnId === turnBase)) return
+        try { attention?.(request) } catch (e) { rememberFailure(e) }
+    }
     function onEvent(method, p) {
         if (!p) return
         if (method === "transport/closed") { rememberFailure(p); return }
+        const request = method === "client/requestRejected" ? p :
+            ["item/started", "item/completed"].includes(method) ? questionItem(p.threadId, p.turnId, p.item) : undefined
+        if (request) {
+            if (attaching) attachingRequests.push(request)
+            else recordRequest(request)
+        }
         const turnEvent = method === "turn/started" || method === "turn/completed"
         // A live turn can finish between the server's resume snapshot and its reply.
         if (attaching) {
@@ -224,7 +281,7 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
         if (previousThread) {
             try {
                 started = await rpc.request("thread/resume", { ...common, threadId: previousThread, excludeTurns: true,
-                    initialTurnsPage: { limit: 1, sortDirection: "desc", itemsView: "notLoaded" } })
+                    initialTurnsPage: { limit: 1, sortDirection: "desc", itemsView: "full" } })
             } catch (e) {
                 if (monitorSavedTurn) throw e.safetyCode ? e : persistedWarning
                 const detail = e.message.replace(/^thread\/resume:\s*/, "")
@@ -241,8 +298,13 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
         checkpoint({ threadId, model: started.model, effort: started.reasoningEffort, phase: "reviewing",
             ...(replacedThread ? { roundInChat: 1, replacedThread, turnId: null, turnBase: null } : {}) })
         if (stopped()) throw new Error(stopped())
-        if (finishOnly) return await finishGoal()
+        if (finishOnly) {
+            attaching = false
+            for (const request of attachingRequests) recordRequest(request)
+            return await finishGoal()
+        }
         let latest = started.initialTurnsPage?.data?.[0]
+        const resumedItems = latest
         if (!replacedThread && attachingTurn) {
             if (latest && attachingTurn.id !== latest.id) {
                 // Different turns crossed the resume reply. Read the current tail.
@@ -261,6 +323,11 @@ export async function reviewRound({ binary, effort, work, log, objective, stoppe
             if (attachingTurn?.id === latest.id) latest = attachingTurn
         }
         attaching = false
+        for (const request of attachingRequests) recordRequest(request)
+        if (ownsLatest && resumedItems?.id === latest.id) for (const item of resumedItems.items ?? []) {
+            const request = questionItem(threadId, latest.id, item)
+            if (request) recordRequest(request)
+        }
         if (monitorSavedTurn) {
             if (latest?.id === savedTurn && latest.status === "failed" && latest.error) {
                 const final = reviewerError(latest.error)

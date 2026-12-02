@@ -11,22 +11,44 @@ $runner = '../../../evidence.mjs'
 node $runner ./probe.mjs ../source --save ./base.json
 ```
 
-The runner supplies an absolute checkout path in `process.argv[2]` and the optional case in `process.argv[3]`. Resolve **all tested runtime code** and repository test helpers from that argument. Keep the retained probe self-contained with Node built-ins or import helpers from the target checkout. Use the same probe file, case, Node version and expectations across comparisons. The probe runs with `--expose-gc`. The default timeout is 120 seconds. Use `--timeout SECONDS` when a longer observation is necessary.
+The runner supplies an absolute checkout path in `process.argv[2]` and the optional case in `process.argv[3]`. Resolve **all tested runtime code** and repository test helpers from that argument. Keep the retained probe self-contained with Node built-ins or import helpers from the target checkout. Use the same probe file, case, Node version and expectations across comparisons. The probe runs with `--expose-gc`. The default timeout is 120 seconds. Use `--timeout SECONDS` when a longer observation is necessary. Casai uses TypeScript: register `tsx` from the tested checkout or launch its declared runner with `cwd` set to that checkout and `--conditions=casai-source`. Never resolve Casai, SDK or test helpers from the live project accidentally.
 
 The final stdout line is JSON containing the checkout actually used and named checkpoints. Each checkpoint records its coverage area, expected and actual observation, and Boolean pass. A measured defect is a completed probe. Let failures of the harness, import or setup escape. The runner exits 0 if all checkpoints pass, 1 for a completed witness with a failing checkpoint, and 2 for an unusable run. A killed subprocess, timeout, or uncaught exception supplies no red proof. Handle an expected kernel crash at its own causal boundary and retain a healthy opposite control.
 
 ```js
 import path from "node:path"
+import { createRequire } from "node:module"
+import { spawnSync } from "node:child_process"
 import { pathToFileURL } from "node:url"
 
-const checkout = process.argv[2]
-const runtime = await import(pathToFileURL(path.join(checkout, "src/index.js")).href)
-// Run the supported program on this runtime. Observe the earlier reader
-// and the opposite control in separate executions when they can interact.
-console.log(JSON.stringify({ checkout, points: {
-    "held-tail": { area: "progress", expected: "B", actual: observed, pass: observed === "B" },
-    "ambiguous-tail": { area: "progress", expected: "pending", actual: control, pass: control === "pending" }
-} }))
+const checkout = path.resolve(process.argv[2])
+const require = createRequire(path.join(checkout, "package.json"))
+const loader = pathToFileURL(require.resolve("tsx/esm")).href
+const program = `
+  import { Config, ConfigError, Transcriber } from "casai"
+  import { MockTranscriptionModelV4 } from "ai/test"
+  let calls = 0
+  const model = new MockTranscriptionModelV4({ doGenerate: async () => {
+    calls++
+    return { text: "local transcript", segments: [], language: "en", durationInSeconds: 0,
+      warnings: [], response: { timestamp: new Date(0), modelId: "local-mock" } }
+  } })
+  const result = await Transcriber({ model })(new Uint8Array(2))
+  const ordinary = result.text === "local transcript" && calls === 1
+  let rejected = false
+  try { Config({ streaming: true }) } catch (error) { rejected = error instanceof ConfigError }
+  console.log(JSON.stringify({ checkout: process.cwd(), points: {
+    "ordinary-call": { area: "native execution and tools", expected: "one completed native result",
+      actual: ordinary ? "one completed native result" : JSON.stringify({ text: result.text, calls }), pass: ordinary },
+    "removed-selector": { area: "public calls and configuration", expected: "rejected without another model call",
+      actual: rejected && calls === 1 ? "rejected without another model call" : JSON.stringify({ rejected, calls }), pass: rejected && calls === 1 }
+  } }))
+`
+const child = spawnSync(process.execPath, ["--expose-gc", "--import", loader,
+  "--conditions=casai-source", "--input-type=module", "-"],
+  { cwd: checkout, input: program, encoding: "utf8", windowsHide: true, timeout: 30000 })
+if (child.error || child.status !== 0) throw child.error ?? new Error(child.stderr || child.stdout)
+process.stdout.write(child.stdout)
 ```
 
 The tool records Git HEAD, tracked patch digest, untracked-file status, Node version, case, probe digest, elapsed seconds and observations. Save receipts outside the tested checkout. A changed working tree is useful for repair verification. The audited baseline and any claimed previous fix require clean checkouts.
@@ -39,21 +61,21 @@ Set `verdict` to `findings` when the draft includes an important finding. Set it
 
 From the round’s `work` directory, run `node ../../../audit.mjs check` to validate your saved `result.json` before handing it over. From the audit folder use `node audit.mjs check RUN-ID`. This read-only command runs the same evidence and ledger checks as publication. It takes no model turn and invokes no probes.
 
-Register retained checks once, for example:
+Register retained checks once, for example (using the setup witness above):
 
 ```json
 {"id":"early","probe":"probe.mjs","receipt":"base.json"}
 ```
 
-Use the coverage keys configured for this round. The starter profile uses `progress`, `ordering and repair`, `representation and identity`, `ownership`, `work` and `method and cursor surface`. Each maps to a nonempty list of evidence references. The following are alternative *entries in one area's list*.
+Use the exact coverage keys in this round's `settings.json` and `BRIEF.md`. The Casai profile uses `public calls and configuration`, `native execution and tools`, `media fidelity and forwarding`, `streaming and resource ownership`, `Node and browser preparation`, and `types, packaging and documentation`. Each maps to a nonempty list of evidence references. The following are alternative *entries in one area's list*.
 
 ```json
-[{"check":"early","point":"held-tail"}]
+[{"check":"early","point":"ordinary-call"}]
 ```
 
 A fresh checkpoint must belong to that area on the audited SHA. One probe may provide distinct observations for several areas. Each failing checkpoint on the current clean source needs its defect finding. Optional blind spots belong in `gaps`. Keep at least one fresh probe on the pinned source. Avoid rerunning release-scale tests when a saved result applies.
 
-- To cite a previously published round, use `{"run":"ROUND-ID","check":"early","point":"held-tail","because":"Same producer, read path and schedule","inputs":["src","test/ordered-thenable.js"]}`. Cite its original measured check. The controller checks the published round, retained witness and receipt, revision, checkpoint, positive result, and coverage area.
+- To cite a previously published round, use `{"run":"ROUND-ID","check":"early","point":"ordinary-call","because":"Same execution, settings and native request","inputs":["src","tests/Phase6Audio.unit.test.ts","package-lock.json"]}`. Cite its original measured check. The controller checks the published round, retained witness and receipt, revision, checkpoint, positive result, and coverage area.
 - For an imported or historical result, keep the original receipt under the audit folder's `sources/`. Use `{"source":"prior-review.md","commit":"FULL_REVIEWED_SHA","excerpt":"exact passage containing the applicable measured result","because":"Explain the case, area, host outcomes, settings and why the prior observation applies","inputs":["relevant/source.js","relevant/test.js"]}`. The file must contain the original SHA and the exact excerpt. Use a different excerpt for a different obligation. When verifying a report, check that the cited result tests the claimed behavior.
 - Across commits, list the complete tracked code, test/loader, contract and configuration inputs on which the cited check depends. A directory is acceptable. Git must show identical entries at both revisions. Changed or missing inputs call for a focused fresh check. On the same SHA, `inputs` may be omitted.
 

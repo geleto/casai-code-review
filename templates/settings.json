@@ -1,6 +1,6 @@
 {
-  "name": "Array kernel",
-  "projectContext": "",
+  "name": "Casai Phase 6",
+  "projectContext": "Casai is a framework-independent TypeScript component library for direct calls and Cascada workflows, delegating model execution to the AI SDK. Review Phase 6 for correctness, concrete simplifications and measurable improvements: modifiers/configuration/types/tools, completed and incremental audio, original-media forwarding, PCM/WAV conversion, and Node/browser audio preparation. Determine implemented, candidate-only and planned scope from the pinned Phase 6 contracts and acceptance record. Keep Phase 6D proposals distinct from implemented guarantees. Preserve native SDK/Cascada ownership and public caller behavior; retain reproducible evidence and tested private trials.",
   "effort": "ultra",
   "repo": "",
   "codex": "codex",
@@ -8,20 +8,21 @@
   "autoSubmitFeedback": false,
   "roundMinutes": 45,
   "coverage": [
-    "progress",
-    "ordering and repair",
-    "representation and identity",
-    "ownership",
-    "work",
-    "method and cursor surface"
+    "public calls and configuration",
+    "native execution and tools",
+    "media fidelity and forwarding",
+    "streaming and resource ownership",
+    "Node and browser preparation",
+    "types, packaging and documentation"
   ],
   "lenses": [
-    "Compare an early reader with a fresh reader of the same capture while one dependency stays pending.",
-    "Follow an earlier failure across a read, a mutation and a repair. Observe which effects ran and what remains visible.",
-    "Construct equal-looking sparse results by different routes. Check holes, identities and the data visible through older captures.",
-    "Pair a discarded capture with a surviving holder. Check the exact point at which excluded data becomes collectible.",
-    "Grow the command history on a fixed input. Count actual work and confirm that a positive control exercises the counter.",
-    "Vary bounded pulls, early exit and simultaneous readers while fixing inputs and host outcomes.",
-    "Trace a duplicated decision to its owner. Delete the duplicate in a private trial and test the case most likely to require the two paths."
+    "Supply distinct configured and invocation inputs through shorthand, named, inherited and tool calls. Observe exactly which input reaches the SDK, how many times preparation and execution run, and whether private resource authority is preserved.",
+    "Forward the same recording as bytes, File/Blob and an ordered stream to a compatible model with the codec worker disabled. Hold input and output tails independently and compare original bytes, MIME, filename, first delivery and final completion.",
+    "Pair a normal recording with one deliberate edit, pause, clock-rounding change or end trim. Compare the actual provider waveform and any prefix before failure against an independent reference; distinguish encoder padding from excluded content.",
+    "Let a provider read one chunk and succeed, fail or abort while the original producer remains open. Observe the original reader or iterator, cancellation reason, worker release and an overlapping invocation.",
+    "Cross a settings or worker-preflight failure with a reusable Blob and a one-shot upload. Count source acquisition, pulls, cancellation and model dispatch; retry the same unclaimed source on a valid call.",
+    "Trace one duplicated format, source-selection, dispatch or cleanup decision to its native or Casai owner. Delete redundant handling in a private trial and test ordinary calls plus the boundary most likely to require separate paths.",
+    "Measure read, copy, allocation and compiler work with bounded counters and a positive control. Vary input size, chunk size or configuration alternatives while preserving exact bytes, timing, types and ownership.",
+    "Take a documented Phase 6 workflow through source and emitted types, package exports and a browser or Node consumer. Compare installed native behavior and distinguish implemented guarantees from decoder candidates, Phase 6D plans and release-only gates."
   ]
 }

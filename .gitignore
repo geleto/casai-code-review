@@ -5,10 +5,12 @@
 !/.gitattributes
 !/LICENSE
 !/README.md
+!/AGENTS.md
 !/START-HERE.md
 !/EVIDENCE.md
 !/audit.mjs
 !/audit.test.mjs
+!/dev-browser.mjs
 !/evidence.mjs
 !/incidents.mjs
 !/reports.mjs
